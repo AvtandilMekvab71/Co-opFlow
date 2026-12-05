@@ -54,6 +54,17 @@ class AuditLog:
                 CREATE TABLE IF NOT EXISTS dispute_cases (
                     case_id TEXT PRIMARY KEY, action_id TEXT UNIQUE NOT NULL,
                     original_txn_id TEXT, evidence_hash TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS tasks (task_id TEXT PRIMARY KEY, record TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS task_actions (
+                    action_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, action TEXT NOT NULL,
+                    scan TEXT NOT NULL, decision TEXT NOT NULL, txn_id TEXT);
+                CREATE INDEX IF NOT EXISTS task_actions_task ON task_actions(task_id);
+                CREATE TABLE IF NOT EXISTS issues (
+                    issue_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, action_id TEXT NOT NULL,
+                    type TEXT NOT NULL, record TEXT NOT NULL, UNIQUE(task_id,action_id,type));
+                CREATE TABLE IF NOT EXISTS task_events (
+                    audit_seq INTEGER PRIMARY KEY, task_id TEXT NOT NULL, record TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS task_events_task ON task_events(task_id,audit_seq);
             ''')
 
     def connect(self):

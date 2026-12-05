@@ -10,6 +10,7 @@ from .crypto import digest
 from .scanner import scan_payload
 from .schemas import (AgentRunRequest, ExecutionBundle, MerchantListing,
                       ProposedAction, SelfDisclosure)
+from .tracker import TaskTracker
 
 
 class PlanningError(ValueError):
@@ -97,8 +98,10 @@ class Orchestrator:
             risk_flags=scan.risk_flags, disclosure=disclosure, idempotency_key=request.idempotency_key)
         # The rail records self_disclosure before policy checks in the same transaction
         # as movement, and compares the submitted mandate with its stored signed copy.
-        result = self.rail.execute(action, expected_mandate=mandate, scan_result=scan)
+        result = TaskTracker(self.rail).submit_proposal(request.user_goal, action, scan,
+            expected_mandate=mandate, candidate=request.agent_response)
         events = [event for event in self.rail.audit.list_events()
                   if event.payload.get('action_id') == request.action_id]
         return ExecutionBundle(disclosure=disclosure, scan_result=scan, proposal=action, mode=mode,
-            decision=result.decision, transaction=result.transaction, audit_events=events)
+            decision=result.decision, transaction=result.transaction, audit_events=events,
+            task_id=result.task_id, response=result.response, output_guard=result.output_guard)

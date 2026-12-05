@@ -86,7 +86,7 @@ def test_scanner_metadata_and_canonical_hash():
 def test_mock_disclosure_order_privacy_and_replay(sandbox, monkeypatch):
     monkeypatch.setattr(orchestrator, 'request_live_plan', lambda *args: pytest.fail('Mock made a network call'))
     payload = body(sandbox)
-    payload['user_goal'] = 'password=my-goal-secret'
+    payload['user_goal'] = 'Buy for my-goal-secret reference'
     payload['merchant_listing']['metadata'] = {'api_key': 'external-secret'}
     first = sandbox.post('/agent/run', json=payload)
     assert first.status_code == 200

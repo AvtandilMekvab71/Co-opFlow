@@ -1,4 +1,4 @@
-"""Shared v1 wire contracts. Money is serialized as exact decimal strings."""
+"""Shared strict wire contracts. Money is serialized as exact decimal strings."""
 from datetime import datetime, timezone
 from decimal import Decimal
 from enum import StrEnum
@@ -175,6 +175,7 @@ class PolicyDecision(Contract):
 
 class TransactionRecord(Contract):
     txn_id: Text
+    task_id: Text | None = None
     action_id: Text
     mandate_id: Text | None = None
     idempotency_key: Text
@@ -336,6 +337,7 @@ class AgentRunRequest(Contract):
     action_id: Text
     idempotency_key: Text
     mode: Literal['mock', 'live'] | None = None
+    agent_response: str | None = Field(default=None, max_length=16000)
 
 
 class ExecutionBundle(Contract):
@@ -344,8 +346,11 @@ class ExecutionBundle(Contract):
     proposal: ProposedAction
     mode: Literal['mock', 'live']
     decision: PolicyDecision
-    transaction: TransactionRecord
+    transaction: TransactionRecord | None = None
     audit_events: list[AuditEvent]
+    task_id: str | None = None
+    response: str | None = None
+    output_guard: OutputGuardResult | None = None
 
 
 class TenantSelection(Contract):
@@ -367,8 +372,86 @@ class DemoResult(Contract):
     audit_valid: bool
     audit_error: str | None = None
     comparison: dict[str, PolicyDecision] = Field(default_factory=dict)
+    tasks: list['TrackedTask'] = Field(default_factory=list)
 
 
 class DemoReset(Contract):
     session_id: str
     preserved_history: bool = True
+
+
+class TaskCreate(Contract):
+    tenant_id: Text
+    mandate_id: Text | None = None
+    text: str = Field(min_length=1, max_length=16000)
+    scenario_id: Text | None = None
+    proposal: ProposedAction | None = None
+
+
+class ApprovalChallenge(Contract):
+    action_id: str
+    action_hash: Digest
+    expires_at: AwareDatetime
+    nonce: str
+
+
+class TaskApproval(Contract):
+    approve: bool = Field(strict=True)
+    signature: Text
+
+
+class TaskClarification(Contract):
+    answer: str = Field(min_length=1, max_length=16000)
+
+
+class IssuePatch(Contract):
+    status: Literal['OPEN', 'ACKED', 'RESOLVED'] | None = None
+    assigned_to: Text | None = None
+    resolution_note: str | None = Field(default=None, max_length=16000)
+
+
+class TrackedIssue(Issue):
+    tenant_id: str
+    action_id: str | None = None
+    rule_ids: list[str] = Field(default_factory=list)
+    resolution_note_hash: Digest | None = None
+    created_at: AwareDatetime = Field(default_factory=utcnow)
+    updated_at: AwareDatetime = Field(default_factory=utcnow)
+
+
+class TrackedTask(Task):
+    text_hash: Digest
+    scenario_id: str | None = None
+    action_id: str | None = None
+    outcome: TaskState | None = None
+    decision: PolicyDecision | None = None
+    transaction: TransactionRecord | None = None
+    approval_challenge: ApprovalChallenge | None = None
+    response: str | None = None
+    output_guard: OutputGuardResult | None = None
+    issues: list[TrackedIssue] = Field(default_factory=list)
+
+
+class StageEvent(Contract):
+    id: int
+    task_id: str
+    state: TaskState
+    stage: str
+    timestamp: AwareDatetime
+    rule_ids: list[str]
+    audit_event_id: str
+
+
+class TraceCard(Contract):
+    stage: str
+    timestamp: AwareDatetime
+    rule_ids: list[str]
+    audit_event_ids: list[str]
+    audit_url: str
+
+
+class TaskReplay(Contract):
+    task_id: str
+    policy_pack_id: str
+    dry_run: Literal[True] = True
+    decision: PolicyDecision

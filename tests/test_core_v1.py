@@ -327,11 +327,11 @@ def test_dry_run_no_payment_and_schema_contract(env):
         assert conn.execute('SELECT COUNT(*) FROM transactions').fetchone()[0] == 0
     assert client.get('/health').json()['policy_pack_version'] == '2.1.0'
     paths = client.get('/openapi.json').json()['paths']
-    assert set(paths) == {'/health', '/mandates', '/actions/evaluate', '/actions/execute',
+    assert {'/health', '/mandates', '/actions/evaluate', '/actions/execute',
                          '/actions/{action_id}/approve', '/transactions/{txn_id}/dispute',
                          '/transactions/{txn_id}/refund', '/audit', '/audit/verify',
                          '/tenants', '/tenants/active', '/agent/run',
-                         '/demo/run/{scenario_name}', '/demo/reset'}
+                         '/demo/run/{scenario_name}', '/demo/reset'} <= set(paths)
 
 
 def test_audit_redacts_nested_secrets(env):

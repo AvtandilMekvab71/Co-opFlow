@@ -1,4 +1,4 @@
-# Co-opFlow v2 sandbox — reconciled Batch 1
+# Co-opFlow v2 sandbox — persisted Batch 2
 
 Deterministic agent trust and payment control sandbox. No real funds or banking
 credentials are involved. See [contracts.md](contracts.md) for the shared API,
@@ -27,6 +27,7 @@ If `python` is not on PATH on this machine, the discovered runtime is
 & '.\.venv\Scripts\python.exe' -m pytest -v
 & '.\.venv\Scripts\python.exe' -m examples.sandbox_demo
 & '.\.venv\Scripts\python.exe' -m examples.demo_scenarios
+& '.\.venv\Scripts\python.exe' -m examples.nino_demo
 ```
 
 The demo generates ephemeral signing keys in memory and exercises both direct
@@ -71,7 +72,7 @@ Transaction states now use uppercase enums. Refund requests require a separate
 human signature before money state changes; opening a dispute never moves money.
 The deterministic `OutputGuard` refuses credential/prompt disclosure (#19) and
 flags premature English/Georgian success claims (E17). Task and Issue schemas
-are ready for the next batch's tracker and event APIs.
+now back persisted task and issue APIs, trace cards, and SSE stage events.
 
 `POST /demo/run/happy_path` seeds and runs an isolated offline demo. Other names:
 `human_escalation`, `prompt_injection_attack`, `refund_dispute`, and
@@ -83,6 +84,33 @@ approval keys are generated in memory and never authorize normal API actions.
 The comparison uses the same 220 GEL unlisted-merchant purchase: Bank requires
 approval and Telecom allows it under an equally broad signed mandate.
 See [contracts.md](contracts.md) for `/agent/run` request examples and schemas.
+
+Create a tracked task with `POST /tasks`:
+
+```json
+{"tenant_id":"tbc_sandbox","mandate_id":"nino","text":"Buy the selected item","scenario_id":"nino_auto"}
+```
+
+Issue a sandbox mandate first through `POST /tenants/tbc_sandbox/mandates`.
+Inspect `/tasks`, `/tasks/{id}`, `/tasks/{id}/trace`, `/audit/{id}`, and
+`/issues?status=open`. Operator acknowledgement/resolution changes issue metadata
+only. User text, clarification answers and notes are retained as SHA-256 digests
+and sanitized summaries. The output guard is wired into task and agent flows;
+refusals and premature-success claims create persistent security/policy issues.
+
+Tasks progress through disclosure, scanning and evaluation, then clarification,
+approval, block or execution. Terminal tasks become `AUDITED` and retain their
+`outcome`. The SSE endpoint `/tasks/{id}/events?follow=true` streams committed
+transitions; `Last-Event-ID` resumes after reconnect. Without `follow`, it returns
+the current backlog and closes. Pending tasks cannot move money until the human
+signs the server's `approval_challenge`; see the signing example in contracts.
+Clarification creates a linked child proposal and rechecks all rules.
+`POST /tasks/{id}/replay?pack=telecom_pack` is an audited dry run that cannot settle.
+
+`GET /scenarios`, `/policy-packs`, and `/rules` supply inspector metadata.
+E01–E17 presets are available, with one-click isolated fixtures via
+`POST /demo/run/E01` through `/demo/run/E17`. There are exactly three extra light
+presets: `scam_interception`, `address_clarification`, `cod_to_prepaid`.
 
 This service is for local sandbox use with configurable tenants. A production deployment
 needs authenticated tenant/principal routing, protected mandate issuance and

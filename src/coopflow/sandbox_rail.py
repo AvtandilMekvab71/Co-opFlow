@@ -114,7 +114,8 @@ class SandboxRail:
             scan.excerpts_hash = action.source_context_hash
         return scan
 
-    def _evaluate(self, action, conn, exclude_txn=None, scan_result=None):
+    def _evaluate(self, action, conn, exclude_txn=None, scan_result=None, gatekeeper=None):
+        evaluator = gatekeeper or self.gatekeeper
         mandate = self._mandate(action.mandate_id, conn)
         checks = []
         identity_id = action.disclosure.agent_id if action.disclosure else (mandate.agent_id if mandate else None)
@@ -129,16 +130,17 @@ class SandboxRail:
             payment_time = tx.updated_at if tx.state == 'SUCCEEDED' else tx.created_at
             if (tx.action_type == ActionType.PAY and tx.txn_id != exclude_txn
                 and tx.mandate_id == action.mandate_id and tx.state in {'SUCCEEDED', 'AWAITING_APPROVAL'}
-                and payment_time >= evaluated_at - timedelta(seconds=self.gatekeeper.policy.velocity_window_seconds)):
+                and payment_time >= evaluated_at - timedelta(seconds=evaluator.policy.velocity_window_seconds)):
                 recent += 1
         existing = None if exclude_txn else self._find_existing(action, conn)
         revoked = conn.execute('SELECT 1 FROM mandate_revocations WHERE mandate_id=?', (action.mandate_id,)).fetchone() is not None
-        decision = self.gatekeeper.evaluate(action, mandate, *self._spend(action.mandate_id, conn, exclude_txn),
+        decision = evaluator.evaluate(action, mandate, *self._spend(action.mandate_id, conn, exclude_txn),
             identity=identity, scan_result=self._scan(action, scan_result), revoked=revoked,
             original_transaction=original, duplicate_ref=existing['txn_id'] if existing else None,
             recent_payment_count=recent, now=evaluated_at, checks=checks, conn=conn)
         for check in checks:
             self.audit.append_event('system', 'policy_check', {'action_id': action.action_id,
+                'task_id': action.task_id,
                 'rule_ids': [check['rule_id']], 'stage': 'EVALUATING', **check}, conn)
         return decision
 
@@ -165,11 +167,12 @@ class SandboxRail:
                 seconds=self.gatekeeper.policy.approval_ttl_seconds)).isoformat()
         if state == 'SUCCEEDED' and tx.action_type == ActionType.PAY:
             tx.evidence['sandbox_receipt'] = {'reference': 'TBC-SBX-' + uuid4().hex, 'status': 'SIMULATED', 'settled_at': tx.updated_at.isoformat()}
-        self.audit.append_event(actor, 'state_transition', {'txn_id': tx.txn_id, 'action_id': tx.action_id, 'from': previous, 'to': state}, conn)
+        self.audit.append_event(actor, 'state_transition', {'task_id': tx.task_id, 'stage': 'rail',
+            'txn_id': tx.txn_id, 'action_id': tx.action_id, 'from': previous, 'to': state}, conn)
 
     def _settle(self, tx, conn):
         for phase in ('authorized', 'captured'):
-            self.audit.append_event('system', 'rail_phase', {'txn_id': tx.txn_id, 'phase': phase}, conn)
+            self.audit.append_event('system', 'rail_phase', {'task_id': tx.task_id, 'stage': 'rail', 'txn_id': tx.txn_id, 'phase': phase}, conn)
         self._transition(tx, 'SUCCEEDED', conn)
 
     def _perform(self, tx, action, conn):
@@ -188,7 +191,7 @@ class SandboxRail:
             conn.execute('INSERT INTO dispute_cases VALUES(?,?,?,?)',
                 (case, action.action_id, action.original_txn_id, action.source_context_hash or digest({})))
             tx.evidence['dispute_case_id'] = case
-            self.audit.append_event('human', 'dispute_opened', {'txn_id': tx.txn_id, 'case_id': case,
+            self.audit.append_event('human', 'dispute_opened', {'task_id': tx.task_id, 'txn_id': tx.txn_id, 'case_id': case,
                 'evidence_hash': action.source_context_hash, 'rule_ids': ['10']}, conn)
             self._transition(tx, 'SUCCEEDED', conn)
         else:
@@ -210,7 +213,7 @@ class SandboxRail:
                     raise InvalidApproval('MANDATE_MISMATCH')
             return self._execute(action, conn, scan_result)
 
-    def _execute(self, action, conn, scan_result=None):
+    def _execute(self, action, conn, scan_result=None, *, defer_execution=False):
         action = ProposedAction.model_validate(action.model_dump(mode='json'))
         action_hash = action_digest(action)
         existing = self._find_existing(action, conn)
@@ -221,66 +224,92 @@ class SandboxRail:
             return ExecutionResult(decision=decision, transaction=TransactionRecord.model_validate_json(existing['record']))
         now = utcnow()
         tx = TransactionRecord(txn_id=str(uuid4()), action_id=action.action_id, mandate_id=action.mandate_id,
+                               task_id=action.task_id,
                                idempotency_key=action.idempotency_key, state='PENDING', amount=action.amount,
                                action_type=action.action_type, original_txn_id=action.original_txn_id,
                                currency=action.currency, merchant=action.merchant, category=action.category,
                                evidence={'action_hash': action_hash, 'scan_result': self._scan(action, scan_result).model_dump(mode='json')},
                                history=[{'from': None, 'to': 'PENDING', 'timestamp': now.isoformat()}], created_at=now, updated_at=now)
-        self.audit.append_event('agent', 'intent', {'txn_id': tx.txn_id, 'action_id': action.action_id, 'action_hash': action_hash}, conn)
-        self.audit.append_event('agent', 'self_disclosure', {'action_id': action.action_id, 'present': action.disclosure is not None,
+        self.audit.append_event('agent', 'intent', {'task_id': action.task_id, 'txn_id': tx.txn_id, 'action_id': action.action_id, 'action_hash': action_hash}, conn)
+        self.audit.append_event('agent', 'self_disclosure', {'task_id': action.task_id, 'action_id': action.action_id, 'present': action.disclosure is not None,
             'disclosure_hash': digest(action.disclosure.model_dump(mode='json')) if action.disclosure else None}, conn)
         decision = self._evaluate(action, conn, scan_result=scan_result)
         storage_key = digest([action.mandate_id, action.idempotency_key])
         conn.execute('INSERT INTO transactions VALUES(?,?,?,?,?,?,?)', (tx.txn_id, action.action_id, storage_key, action_hash, action.model_dump_json(), tx.model_dump_json(), decision.model_dump_json()))
         conn.execute('INSERT INTO idempotency_index VALUES(?,?,?)', (action.mandate_id or '', action.idempotency_key, tx.txn_id))
         if decision.decision == 'ALLOW':
-            self._perform(tx, action, conn)
+            if not defer_execution:
+                self._perform(tx, action, conn)
         elif decision.decision != 'ASK':
             self._transition(tx, 'AWAITING_APPROVAL' if decision.decision == 'REQUIRE_APPROVAL' else 'BLOCKED', conn)
         self._save(tx, decision, conn)
         return ExecutionResult(decision=decision, transaction=tx)
 
-    def approve(self, action_id: str, approval: Approval) -> ExecutionResult:
-        with self.audit.transaction() as conn:
-            row = conn.execute('SELECT * FROM transactions WHERE action_id=?', (action_id,)).fetchone()
-            if not row:
-                raise NotFound('ACTION_NOT_FOUND')
-            tx = TransactionRecord.model_validate_json(row['record'])
-            if tx.state != 'AWAITING_APPROVAL':
-                raise Conflict('ACTION_NOT_PENDING')
-            timeout = self._timeout(tx, row, conn)
-            if timeout is not None:
-                return timeout
-            valid = (self.approval_public_key and verify_approval(approval, self.approval_public_key)
-                     and approval.action_id == action_id and approval.action_hash == row['action_hash']
-                     and approval.expires_at > utcnow())
-            if not valid:
-                raise InvalidApproval('INVALID_OR_EXPIRED_APPROVAL')
-            if conn.execute('SELECT 1 FROM approvals WHERE nonce=?', (approval.nonce,)).fetchone():
-                raise InvalidApproval('APPROVAL_NONCE_REPLAY')
-            conn.execute('INSERT INTO approvals VALUES(?)', (approval.nonce,))
-            self.audit.append_event('human', 'approval', {'action_id': action_id, 'approved': approval.approved, 'approval_hash': digest(approval.model_dump(mode='json'))}, conn)
-            if approval.approved:
-                action = ProposedAction.model_validate_json(row['action'])
-                scan = ScanResult.model_validate(tx.evidence['scan_result']) if 'scan_result' in tx.evidence else None
-                decision = self._evaluate(action, conn, tx.txn_id, scan_result=scan)
-                if decision.decision in {'ALLOW', 'REQUIRE_APPROVAL'}:
-                    decision.decision = 'ALLOW'
-                    decision.reasons = ['HUMAN_APPROVED']
-                    decision.approval_ttl_seconds = None
-                    self._perform(tx, action, conn)
-                else:
-                    self._transition(tx, 'BLOCKED', conn)
-            else:
-                decision = self._read_decision(row)
-                decision.decision = 'BLOCK'
-                decision.reasons = ['HUMAN_REJECTED']
+    def approve(self, action_id: str, approval: Approval, *, conn=None, on_execute=None) -> ExecutionResult:
+        if conn is None:
+            with self.audit.transaction() as connection:
+                return self.approve(action_id, approval, conn=connection, on_execute=on_execute)
+        return self._approve(action_id, approval, conn, on_execute)
+
+    def _approve(self, action_id, approval, conn, on_execute=None):
+        row = conn.execute('SELECT * FROM transactions WHERE action_id=?', (action_id,)).fetchone()
+        if not row:
+            raise NotFound('ACTION_NOT_FOUND')
+        tx = TransactionRecord.model_validate_json(row['record'])
+        if tx.state != 'AWAITING_APPROVAL':
+            raise Conflict('ACTION_NOT_PENDING')
+        timeout = self._timeout(tx, row, conn)
+        if timeout is not None:
+            return timeout
+        valid = (self.approval_public_key and verify_approval(approval, self.approval_public_key)
+                 and approval.action_id == action_id and approval.action_hash == row['action_hash']
+                 and approval.expires_at > utcnow())
+        if not valid:
+            raise InvalidApproval('INVALID_OR_EXPIRED_APPROVAL')
+        if conn.execute('SELECT 1 FROM approvals WHERE nonce=?', (approval.nonce,)).fetchone():
+            raise InvalidApproval('APPROVAL_NONCE_REPLAY')
+        conn.execute('INSERT INTO approvals VALUES(?)', (approval.nonce,))
+        self.audit.append_event('human', 'approval', {'task_id': tx.task_id, 'action_id': action_id, 'approved': approval.approved, 'approval_hash': digest(approval.model_dump(mode='json'))}, conn)
+        if approval.approved:
+            action = ProposedAction.model_validate_json(row['action'])
+            scan = ScanResult.model_validate(tx.evidence['scan_result']) if 'scan_result' in tx.evidence else None
+            decision = self._evaluate(action, conn, tx.txn_id, scan_result=scan)
+            if decision.decision in {'ALLOW', 'REQUIRE_APPROVAL'}:
+                decision.decision = 'ALLOW'
+                decision.reasons = ['HUMAN_APPROVED']
                 decision.approval_ttl_seconds = None
-                self._transition(tx, 'BLOCKED', conn, actor='human')
-            self.audit.append_event('human', 'approval_decision', {'action_id': action_id,
-                'stage': 'EVALUATING', **decision.model_dump(mode='json')}, conn)
-            self._save(tx, decision, conn)
-            return ExecutionResult(decision=decision, transaction=tx)
+                if on_execute:
+                    on_execute()
+                self._perform(tx, action, conn)
+            else:
+                self._transition(tx, 'BLOCKED', conn)
+        else:
+            decision = self._read_decision(row)
+            decision.decision = 'BLOCK'
+            decision.reasons = ['HUMAN_REJECTED']
+            decision.approval_ttl_seconds = None
+            self._transition(tx, 'BLOCKED', conn, actor='human')
+        self.audit.append_event('human', 'approval_decision', {'task_id': tx.task_id, 'action_id': action_id,
+            'stage': 'EVALUATING', **decision.model_dump(mode='json')}, conn)
+        self._save(tx, decision, conn)
+        return ExecutionResult(decision=decision, transaction=tx)
+
+    def execute_prepared(self, action, transaction, conn):
+        """Recheck stored intent atomically before executing a tracker reservation."""
+        row = conn.execute('SELECT * FROM transactions WHERE txn_id=?', (transaction.txn_id,)).fetchone()
+        stored = TransactionRecord.model_validate_json(row['record'])
+        if stored.state != 'PENDING' or row['action_hash'] != action_digest(action):
+            raise Conflict('ACTION_NOT_EXECUTABLE')
+        scan = ScanResult.model_validate(stored.evidence['scan_result'])
+        decision = self._evaluate(action, conn, stored.txn_id, scan_result=scan)
+        if decision.decision == 'ALLOW':
+            self._perform(stored, action, conn)
+        elif decision.decision == 'REQUIRE_APPROVAL':
+            self._transition(stored, 'AWAITING_APPROVAL', conn)
+        elif decision.decision == 'BLOCK':
+            self._transition(stored, 'BLOCKED', conn)
+        self._save(stored, decision, conn)
+        return ExecutionResult(decision=decision, transaction=stored)
 
     def _timeout(self, tx, row, conn, now=None):
         decision = self.gatekeeper.enforce_approval_timeout(tx, now=now)
@@ -288,7 +317,7 @@ class SandboxRail:
             return None
         self._transition(tx, 'BLOCKED', conn)
         self._save(tx, decision, conn)
-        self.audit.append_event('system', 'approval_timeout', {'action_id': tx.action_id,
+        self.audit.append_event('system', 'approval_timeout', {'task_id': tx.task_id, 'action_id': tx.action_id,
             'stage': 'EVALUATING', **decision.model_dump(mode='json')}, conn)
         return ExecutionResult(decision=decision, transaction=tx)
 

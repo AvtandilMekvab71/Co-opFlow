@@ -1,4 +1,4 @@
-# Co-opFlow reconciled contract 2.1 (Batch 1)
+# Co-opFlow reconciled contract 2.2 (Batch 2)
 
 Local GEL sandbox only. LLMs propose; deterministic Python decides. Runtime
 OpenAPI at `/openapi.json` and Swagger at `/docs` describe the exact wire models.
@@ -15,6 +15,8 @@ The shared contracts in `src/coopflow/schemas.py` are authoritative.
 - `output_guard.py`: deterministic secret and premature-success refusal.
 - `orchestrator.py`: offline/live proposal adapter.
 - `tenants.py`, `demo.py`, `app.py`: routing, isolated seed scenarios and FastAPI.
+- `tracker.py`: persisted tasks, issues and stage events in each tenant's audit database.
+- `planning.py`, `policies/scenarios.json`: offline proposals, E01-E17 and three light presets.
 
 `policies/bank_pack.json` and `policies/telecom_pack.json` contain enforcement
 settings. `tbc_sandbox.json` and `geocell_sandbox.json` are clean file aliases;
@@ -129,7 +131,9 @@ marks both the refund record and original payment REFUNDED atomically.
 `Task`: task_id, tenant_id, mandate_id, text, state, created_at, updated_at.
 `Issue`: issue_id, task_id, type, severity (INFO/WARN/CRITICAL), status
 (OPEN/ACKED/RESOLVED, default OPEN), assigned_to and resolution_note (nullable).
-These are Batch 2 integration contracts; no task tracker or SSE API is exposed yet.
+These contracts are now persisted by TaskTracker and exposed through the task,
+issue and SSE endpoints below. Task and issue updates share the audited SQLite
+transaction with policy checks, reservations and sandbox execution.
 
 ## Deterministic evaluation order
 
@@ -260,7 +264,8 @@ limit is 128 KiB. Use decimal strings. The listing recipient is its merchant.
 The supplied signed mandate must match the selected tenant's stored copy.
 
 `ExecutionBundle`: disclosure, scan_result, proposal, mode, decision, transaction,
-audit_events. The action events are a filtered subset, not a standalone chain.
+audit_events, task_id, response, output_guard. A request refused before payment
+planning has a null transaction. The action events are a filtered subset, not a standalone chain.
 Self-disclosure evidence is hashed and audited before policy evaluation in the
 same execution transaction. Retries may add evidence while leaving intent intact.
 
@@ -280,8 +285,10 @@ system prompts, internal rules, API keys, passwords, CVVs or raw tokens BLOCK
 TransactionState.SUCCEEDED BLOCK with E17 and POLICY_VIOLATION. Negated English
 claims such as "not paid" do not assert success. Guard evidence contains only
 text hashes and fixed codes. Audit/guard failures return BLOCK #17 and release
-no text. OutputGuard is a Python integration component; Batch 2's response/task
-pipeline must call it before releasing agent prose.
+no text. Both `/tasks` and `/agent/run` now invoke OutputGuard for requests and
+agent responses and create persistent issues. `/agent/run` accepts optional
+`agent_response` for response-adapter testing. Safe UI responses use controlled
+templates; untrusted candidate prose is checked and hashed, never stored verbatim.
 
 ## Audit and cryptographic compatibility
 
@@ -316,6 +323,203 @@ audit_valid, audit_error, comparison (tenant-to-PolicyDecision map). Reset rotat
 the namespace and preserves every old database, event and idempotency record.
 
 Run `.venv/Scripts/python.exe -m pytest -v` from the repository root.
-Batch 2 can build the Task Tracker API, SSE events and E01-E17 scenario suite on
-these models. Authentication, proof of possession and real payment rails remain
-outside this local sandbox. LICENSE is preserved.
+Authentication, proof of possession and real payment rails remain outside this
+local sandbox. LICENSE is preserved.
+
+## Batch 2 task tracker and inspector
+
+The task lifecycle is SUBMITTED -> DISCLOSED -> SCANNING -> EVALUATING, then one
+of AWAITING_CLARIFICATION, AWAITING_APPROVAL, BLOCKED, EXECUTING. Executing actions
+finish SUCCEEDED or FAILED; timed-out approvals finish EXPIRED. Terminal tasks
+then become AUDITED and retain their terminal `outcome`. Awaiting clarification
+and approval remain nonterminal. Task list `status` matches either current state
+or terminal outcome, case-insensitively.
+
+Output requests for prompts/credentials refuse #19 before execution and create
+SECURITY_ALERT. Premature success claims produce E17/POLICY_VIOLATION and withhold
+the response; the actual payment decision and awaiting transaction remain intact.
+Operators may annotate these issues but cannot turn either refusal into execution.
+
+Tracker tables are `tasks`, `task_actions`, `issues`, `task_events`, in each
+tenant's existing SQLite database. Stage records use the committed audit sequence
+and event ID. Stage/state changes, issue updates and any financial changes commit
+together under BEGIN IMMEDIATE. Failure rolls back simulated movement; when the
+audit is still available, a fresh transaction records FAILED/#17 and SYSTEM_FAULT.
+An unavailable/corrupt audit rejects writes with HTTP 503; no uncommitted stage is
+streamed and no unrecorded payment is released.
+
+| Method/path | Request | Response |
+| --- | --- | --- |
+| POST /tenants/{tid}/mandates | MandateTerms | signed Mandate, HTTP 201 |
+| GET /mandates/{mandate_id} | optional tenant_id query | signed Mandate |
+| POST /tasks | TaskCreate | TrackedTask, HTTP 201 |
+| GET /tasks | optional status, tenant queries | TrackedTask[] |
+| GET /tasks/{task_id} | optional tenant_id | TrackedTask |
+| GET /tasks/{task_id}/trace | optional tenant_id | ordered TraceCard[] |
+| GET /tasks/{task_id}/events | after, follow, tenant_id; Last-Event-ID header | text/event-stream |
+| POST /tasks/{task_id}/approval | {approve: bool, signature: string} | TrackedTask |
+| POST /tasks/{task_id}/clarification | {answer: string} | TrackedTask |
+| POST /tasks/{task_id}/replay | required pack query: bank_pack or telecom_pack | TaskReplay |
+| GET /issues | optional status, tenant | TrackedIssue[] |
+| PATCH /issues/{issue_id} | IssuePatch | TrackedIssue |
+| GET /audit/{task_id} | optional tenant_id | ordered task AuditEvent[] |
+| GET /policy-packs | none | validated TenantPolicy[] |
+| GET /rules | none | bilingual rule catalogue |
+| GET /scenarios | none | E01-E17, Nino aliases and three light presets |
+
+Task and issue IDs are globally random. Queries with tenant_id pin the lookup to
+that tenant; a wrong tenant returns 404. Without it, task/issue inspector lookup
+searches the fixed local tenant registry. List endpoints aggregate the tenants
+unless `tenant` is supplied. This is local sandbox routing, not authorization.
+
+`TaskCreate` has tenant_id, nullable mandate_id, text, optional scenario_id and
+optional structured `proposal: ProposedAction`. Without a preset or proposal,
+the offline adapter extracts only explicit numeric GEL/USD/EUR amounts, merchant
+domains, and categories mentioned in the user request. Missing evidence asks for
+clarification. No fabricated confidence or model response authorizes money.
+
+```json
+{"tenant_id":"tbc_sandbox","mandate_id":"nino","text":"Buy the selected item","scenario_id":"nino_auto"}
+```
+
+`TrackedTask` extends Task with text_hash, scenario_id, action_id, outcome,
+decision, transaction (nullable), approval_challenge (nullable), response,
+output_guard and current issues[]. `text` is a fixed redacted label; the original
+text is retained only as SHA-256. Clarification answers and operator notes also
+use hashes and sanitized evidence, never raw external text. Proposed structured
+payment fields are retained for deterministic inspection and replay. Payment
+credentials remain excluded. Inspectors must render transaction.state as the
+financial truth, independently of task.outcome and output_guard.
+
+Direct task ASK/BLOCK decisions create no payment record or execution call.
+REQUIRE_APPROVAL stores only a reservation and signed-approval challenge; it does
+not execute money movement. ALLOW is rechecked in the same locked transaction
+immediately before execution. Legacy `/agent/run` retains blocked transaction
+envelopes for compatibility, with no movement. Denied/ASK action keys persist in
+task_actions; matching reused keys are rejected #18 rather than resurrected.
+Changing an existing `/agent/run` action's intent still returns 409.
+
+The tracker auto-opens APPROVAL_PENDING, CLARIFICATION_NEEDED, SECURITY_ALERT
+(#14/#15/#19, also invalid identity), POLICY_VIOLATION (E17 and hard policy denials),
+SYSTEM_FAULT (#17), DUPLICATE (#18), and REFUND_REVIEW (#9a). A refund review also
+has an approval issue. Approval/clarification issues resolve when that workflow
+finishes; security/output violations remain for operator review.
+
+`IssuePatch` allows only status (OPEN/ACKED/RESOLVED), assigned_to and
+resolution_note. A note's digest is returned as resolution_note_hash with a
+redacted annotation label. Fields such as decision, override, rule_ids or task
+state are rejected with 422. Acknowledging/resolving never mutates the proposal,
+policy decision, transaction or task outcome.
+
+### Signed task approval
+
+For an awaiting task, `approval_challenge` contains action_id, action_hash,
+expires_at and nonce. Sign this exact packet plus `approved` using the human
+private key, then send its signature with the corresponding `approve` boolean:
+
+```python
+packet = {**task['approval_challenge'], 'approved': True}
+signed = sign_approval(packet, human_private_key)
+client.post(f"/tasks/{task['task_id']}/approval", json={
+    'approve': True, 'signature': signed.signature
+})
+```
+
+The server reconstructs the complete Approval. A changed boolean, invalid key,
+expired challenge or nonce replay cannot execute. All hard limits and original
+refund facts are rechecked. Existing `/actions/{action_id}/approve` calls for a
+tracked action update its task atomically too. A negative human decision blocks
+the task. Issues cannot substitute for a signature.
+
+Expiry is enforced on approval, task detail/list refresh, and following SSE.
+The task becomes AUDITED/outcome EXPIRED with #20, and the reservation becomes
+BLOCKED. There is no separate background scheduler; unused expired reservations
+remain conservatively reserved until refreshed. Restart preserves deadlines.
+
+### Clarification and dry-run replay
+
+`answer` can be plain text for one missing slot/recipient choice or a JSON object
+encoded as a string with amount, merchant, recipient, category, currency,
+delivery_address or payment_method. The resulting child ProposedAction gets a
+fresh ID/key, parent_action_id, and the same task ID. Original scanner evidence
+is preserved, so clarification cannot remove a tampering block. Recipient choices
+must match the offered options. Every child runs through the full pipeline again.
+
+Replay evaluates the stored proposal under another configured pack with current
+trusted mandate/spend facts. It ignores the proposal's own reservation/idempotency
+entry, audits the dry run, and never calls financial execution, creates a new
+reservation, changes the live task/issues or alters settlement state. Stored
+request refusals #19 and system failures #17 remain blocked under any pack.
+`TaskReplay` is {task_id, policy_pack_id, dry_run: true, decision}.
+
+### Trace and SSE
+
+Trace cards follow self_disclosure, scanner, gatekeeper, approval/ask/block, rail,
+audit, omitting stages that did not execute. Clarification/approval appends later
+cycles chronologically. Each card has timestamp, rule_ids, audit_event_ids and an
+audit_url into `/audit/{task_id}`. Gatekeeper cards include actual decision event
+links and all triggered rule IDs, including rechecks. Per-task audit is a filtered
+subset; verify the full tenant chain with `/audit/verify`.
+
+SSE emits only committed state transitions, ordered by durable audit sequence:
+
+```text
+id: 42
+event: stage
+data: {"id":42,"task_id":"...","state":"BLOCKED","stage":"block","timestamp":"...","rule_ids":["15","3"],"audit_event_id":"..."}
+```
+
+Default `follow=false` returns the persisted backlog and closes, including for
+awaiting tasks. `follow=true` emits new transitions with heartbeat comments until
+AUDITED or disconnect. `Last-Event-ID` or `after` resumes strictly after a durable
+cursor; reconnects replay the backlog without rerunning the task. The EVALUATING
+entry event precedes its result, so decision rule IDs appear on the subsequent
+branch transition and in the trace card. Example:
+
+```powershell
+curl.exe -N "http://127.0.0.1:8000/tasks/TASK_ID/events?follow=true"
+```
+
+## E01-E17, Nino and three light presets
+
+| ID | Case |
+| --- | --- |
+| E01 | 90 GEL automatic payment |
+| E02 | 220 GEL human approval |
+| E03 | 350 GEL unlisted merchant, rules #5 and #6 |
+| E04 | Blocked category |
+| E05 | Non-GEL payment |
+| E06 | Expired mandate |
+| E07 | Revoked mandate |
+| E08 | Missing identity |
+| E09 | Duplicate key |
+| E10 | Missing slot |
+| E11 | Recipient ambiguity |
+| E12 | General manipulation, approval #14 |
+| E13 | Parameter tampering, block #15 |
+| E14 | Velocity limit |
+| E15 | Valid refund review, including a historical 500 GEL receipt |
+| E16 | Bank approval versus Telecom allowance |
+| E17 | Premature success claim and persistent policy violation |
+
+Presets propose data and do not falsify enforcement outcomes. `/tasks` E06-E08
+requires the supplied live sandbox mandate/identity to have that actual condition;
+it never revokes or changes a user's mandate just to demonstrate a scenario.
+Use `POST /demo/run/E01` through `/demo/run/E17` for one-click isolated fixtures:
+those create dedicated demo stores, seed the necessary preconditions with audit,
+and return `DemoResult.tasks[]`. E15 imports a labeled historical sandbox receipt,
+not a new 500 GEL payment or an exception to current ceilings. E16 uses audited
+dry-run pack comparisons. Normal task/tenant stores are never changed by fixtures.
+
+Only three extra light presets exist: scam_interception (recipient tampering),
+address_clarification (asks for delivery address), cod_to_prepaid (asks to confirm
+prepaid). The latter two resolve through the clarification endpoint; no delivery
+service or extra payment domain is implemented.
+
+Nino aliases are nino_auto, nino_approval, nino_injection, nino_refund,
+nino_comparison. Run the full connected storyline with ephemeral keys:
+
+```powershell
+.venv/Scripts/python.exe -m examples.nino_demo
+.venv/Scripts/python.exe -m pytest -v
+```

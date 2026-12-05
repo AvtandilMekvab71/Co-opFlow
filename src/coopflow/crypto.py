@@ -17,6 +17,14 @@ def digest(value) -> str:
     return hashlib.sha256(canonical_json(value).encode('utf-8')).hexdigest()
 
 
+def action_digest(action) -> str:
+    """Observational timestamps and ephemeral payment credentials are not intent."""
+    body = action.model_dump(mode='json', exclude={'ts', 'payment_token'})
+    if body.get('disclosure'):
+        body['disclosure'].pop('ts', None)
+    return digest(body)
+
+
 def generate_keypair() -> tuple[str, str]:
     key = Ed25519PrivateKey.generate()
     private = key.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())

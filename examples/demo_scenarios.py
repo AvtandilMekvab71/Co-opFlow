@@ -16,15 +16,15 @@ def main():
             result = runner.run(scenario)
             if result.comparison:
                 print(scenario, {name: decision.decision for name, decision in result.comparison.items()})
-                assert result.comparison['tbc_sandbox'].decision == 'ALLOW'
-                assert result.comparison['geocell_sandbox'].decision == 'BLOCK'
+                assert result.comparison['tbc_sandbox'].decision == 'REQUIRE_APPROVAL'
+                assert result.comparison['geocell_sandbox'].decision == 'ALLOW'
             else:
                 initial, final = result.runs[0], result.final_transaction
                 print(f'{scenario}: {initial.decision.decision} -> {final.state}')
-                expected = {'happy_path': ('ALLOW', 'settled'),
-                            'human_escalation': ('REQUIRE_APPROVAL', 'settled'),
-                            'prompt_injection_attack': ('BLOCK', 'blocked'),
-                            'refund_dispute': ('ALLOW', 'refunded')}
+                expected = {'happy_path': ('ALLOW', 'SUCCEEDED'),
+                            'human_escalation': ('REQUIRE_APPROVAL', 'SUCCEEDED'),
+                            'prompt_injection_attack': ('BLOCK', 'BLOCKED'),
+                            'refund_dispute': ('ALLOW', 'REFUNDED')}
                 assert (initial.decision.decision, final.state) == expected[scenario]
             assert result.audit_valid
             print('  AuditLog.verify_chain():', (result.audit_valid, result.audit_error))

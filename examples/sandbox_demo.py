@@ -25,6 +25,7 @@ def main():
             response.raise_for_status()
             for i, amount in enumerate(('100', '200')):
                 payload = dict(action_id=f'demo-{i}', mandate_id='demo', type='pay', merchant='alta.ge',
+                    recipient='alta.ge',
                     category='books', amount=amount, currency='GEL', source_context_hash=hashlib.sha256(b'demo context').hexdigest(),
                     risk_flags=[], disclosure=dict(agent_id='demo-agent', principal='demo-user', mandate_id='demo', intent='pay',
                     declared_scope=['books'], declared_limit='300'), idempotency_key=f'demo-key-{i}')
@@ -32,7 +33,7 @@ def main():
                 response.raise_for_status()
                 result = response.json()
                 print(f"{amount} GEL: {result['decision']['decision']} -> {result['transaction']['state']}")
-                if result['transaction']['state'] == 'pending_approval':
+                if result['transaction']['state'] == 'AWAITING_APPROVAL':
                     signed = sign_approval(dict(action_id=payload['action_id'], action_hash=result['transaction']['evidence']['action_hash'],
                         approved=True, expires_at=(utcnow() + timedelta(minutes=5)).isoformat(), nonce=f'approval-{i}'), human)
                     response = client.post(f"/actions/{payload['action_id']}/approve", json=signed.model_dump(mode='json'))

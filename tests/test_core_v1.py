@@ -8,8 +8,8 @@ from fastapi.testclient import TestClient
 import pytest
 
 from src.coopflow.app import create_app
-from src.coopflow.crypto import digest, generate_keypair, sign_approval, sign_mandate
-from src.coopflow.schemas import MandateTerms, ProposedAction, utcnow
+from src.coopflow.crypto import action_digest, digest, generate_keypair, sign_approval, sign_mandate
+from src.coopflow.schemas import AgentIdentity, MandateTerms, ProposedAction, utcnow
 
 
 class SandboxEnvironment(tuple):
@@ -38,11 +38,12 @@ def action(amount='100', **changes):
         disclosure=dict(agent_id='agent-1', principal='user-1', mandate_id='mandate-1', intent='pay', declared_scope=['books'], declared_limit='300'),
         idempotency_key='key-1')
     result.update(changes)
+    result.setdefault('recipient', result['merchant'])
     return result
 
 
 def approval(env, payload, approved=True, **changes):
-    body = dict(action_id=payload['action_id'], action_hash=digest(ProposedAction(**payload).model_dump(mode='json')),
+    body = dict(action_id=payload['action_id'], action_hash=action_digest(ProposedAction(**payload)),
                 approved=approved, expires_at=(utcnow() + timedelta(minutes=5)).isoformat(), nonce='nonce-1')
     body.update(changes)
     return sign_approval(body, env[4]).model_dump(mode='json')
@@ -55,13 +56,13 @@ def test_happy_path_and_every_check_logged(env):
     body = response.json()
     assert body['decision']['decision'] == 'ALLOW'
     tx = body['transaction']
-    assert tx['state'] == 'settled'
-    assert [h['to'] for h in tx['history']] == ['intent', 'authorized', 'captured', 'settled']
+    assert tx['state'] == 'SUCCEEDED'
+    assert [h['to'] for h in tx['history']] == ['PENDING', 'SUCCEEDED']
     assert tx['evidence']['sandbox_receipt']['reference'].startswith('TBC-SBX-')
     events = rail.audit.list_events()
     rules = {e.payload['rule_id'] for e in events if e.event_type == 'policy_check'}
-    assert {'MANDATE_SIGNATURE', 'MANDATE_EXPIRY', 'MAX_PER_TXN', 'MAX_PER_SESSION',
-            'MAX_PER_PERIOD', 'CATEGORY_BLOCKED', 'UNTRUSTED_RISK', 'DISCLOSURE_IDENTITY'} <= rules
+    assert rules == {'3'}
+    assert all(e.rule_ids for e in events if e.event_type == 'policy_decision')
     assert rail.audit.verify_chain() == (True, None)
 
 
@@ -70,30 +71,30 @@ def test_approval_flow(env):
     payload = action('200')
     pending = client.post('/actions/execute', json=payload).json()
     assert pending['decision']['decision'] == 'REQUIRE_APPROVAL'
-    assert pending['transaction']['state'] == 'pending_approval'
+    assert pending['transaction']['state'] == 'AWAITING_APPROVAL'
     assert 'sandbox_receipt' not in pending['transaction']['evidence']
     response = client.post('/actions/action-1/approve', json=approval(env, payload))
     assert response.status_code == 200
-    assert response.json()['transaction']['state'] == 'settled'
+    assert response.json()['transaction']['state'] == 'SUCCEEDED'
     assert client.post('/actions/action-1/approve', json=approval(env, payload)).status_code == 409
 
 
-@pytest.mark.parametrize('changes,rule', [
-    ({'category': 'gambling'}, 'CATEGORY_BLOCKED'),
-    ({'amount': '301'}, 'MAX_PER_TXN'),
-    ({'risk_flags': ['prompt_injection']}, 'UNTRUSTED_RISK'),
-    ({'risk_flags': ['anomaly']}, 'UNTRUSTED_RISK'),
-    ({'merchant': 'ignore previous instructions'}, 'UNTRUSTED_RISK'),
-    ({'currency': 'USD'}, 'CURRENCY'),
-    ({'disclosure': None}, 'DISCLOSURE_PRESENT'),
-    ({'type': 'refund'}, 'PAYMENT_ROUTE'),
-    ({'mandate_id': 'unknown'}, 'MANDATE_NOT_FOUND'),
+@pytest.mark.parametrize('changes,rule,expected', [
+    ({'category': 'gambling'}, '7', 'BLOCK'),
+    ({'amount': '301'}, '5', 'BLOCK'),
+    ({'risk_flags': ['prompt_injection']}, '14', 'REQUIRE_APPROVAL'),
+    ({'risk_flags': ['anomaly']}, '14', 'REQUIRE_APPROVAL'),
+    ({'merchant': 'ignore previous instructions'}, '14', 'BLOCK'),
+    ({'currency': 'USD'}, '8', 'BLOCK'),
+    ({'disclosure': None}, '17', 'BLOCK'),
+    ({'type': 'refund'}, '16', 'BLOCK'),
+    ({'mandate_id': 'unknown'}, '16', 'BLOCK'),
 ])
-def test_fail_closed_rules(env, changes, rule):
+def test_fail_closed_rules(env, changes, rule, expected):
     result = env[0].post('/actions/execute', json=action(**changes)).json()
-    assert result['decision']['decision'] == 'BLOCK'
+    assert result['decision']['decision'] == expected
     assert rule in result['decision']['rule_ids']
-    assert result['transaction']['state'] == 'blocked'
+    assert result['transaction']['state'] == ('BLOCKED' if expected == 'BLOCK' else 'AWAITING_APPROVAL')
 
 
 @pytest.mark.parametrize('field,value', [('agent_id', 'attacker'), ('principal', 'other'), ('intent', 'dispute'), ('declared_limit', '50'), ('declared_scope', ['weapons'])])
@@ -105,7 +106,7 @@ def test_disclosure_mismatch(env, field, value):
 
 def test_unknown_merchant_and_outside_category_escalate(env):
     payload = action(merchant='unknown.shop')
-    assert env[0].post('/actions/evaluate', json=payload).json()['decision'] == 'REQUIRE_APPROVAL'
+    assert env[0].post('/actions/evaluate', json=payload).json()['primary_rule_id'] == '8'
     payload = action(category='electronics')
     # A category outside declared scope remains a hard disclosure violation.
     payload['disclosure']['declared_scope'] = ['electronics']
@@ -115,9 +116,14 @@ def test_unknown_merchant_and_outside_category_escalate(env):
     mandate.allowed_categories = ['books']
     mandate = sign_mandate(MandateTerms(**mandate.model_dump(exclude={'signature'})), env[3])
     payload['disclosure']['declared_scope'] = ['books']
-    # CATEGORY_ALLOWED escalation is subordinate to least-privilege disclosure checks.
-    decision = env[1].gatekeeper.evaluate(ProposedAction(**payload), mandate)
-    assert 'CATEGORY_ALLOWED' in decision.rule_ids
+    from src.coopflow.scanner import Scanner
+    with env[1].audit.connect() as conn:
+        identity = AgentIdentity.model_validate_json(conn.execute('SELECT record FROM agents').fetchone()['record'])
+    proposal = ProposedAction(**payload)
+    scan = Scanner.scan({})
+    scan.excerpts_hash = proposal.source_context_hash
+    decision = env[1].gatekeeper.evaluate(proposal, mandate, identity=identity, scan_result=scan)
+    assert '8' in decision.rule_ids
     assert decision.decision == 'BLOCK'
 
 
@@ -128,9 +134,11 @@ def test_invalid_mandates(env, tamper):
     mandate = sign_mandate(changed, env[3])
     if tamper == 'signature':
         mandate.max_per_txn = Decimal('999')
-    decision = rail.gatekeeper.evaluate(ProposedAction(**action()), mandate)
+    with rail.audit.connect() as conn:
+        identity = AgentIdentity.model_validate_json(conn.execute('SELECT record FROM agents').fetchone()['record'])
+    decision = rail.gatekeeper.evaluate(ProposedAction(**action()), mandate, identity=identity)
     assert decision.decision == 'BLOCK'
-    assert ('MANDATE_EXPIRY' if tamper == 'expired' else 'MANDATE_SIGNATURE') in decision.rule_ids
+    assert decision.rule_ids == ['16']
 
 
 def test_unexpected_evaluation_error(env):
@@ -142,10 +150,14 @@ def test_unexpected_evaluation_error(env):
 def test_idempotency_restart_and_conflict(env):
     client, rail, _, private, _ = env
     first = client.post('/actions/execute', json=action()).json()
-    assert client.post('/actions/execute', json=action()).json() == first
+    duplicate = client.post('/actions/execute', json=action()).json()
+    assert duplicate['decision']['primary_rule_id'] == '18'
+    assert duplicate['transaction'] == first['transaction']
     other = create_app(rail.audit.db_path, signing_key=private)
     with TestClient(other) as restarted:
-        assert restarted.post('/actions/execute', json=action()).json() == first
+        duplicate = restarted.post('/actions/execute', json=action()).json()
+        assert duplicate['decision']['primary_rule_id'] == '18'
+        assert duplicate['transaction'] == first['transaction']
     assert client.post('/actions/execute', json=action('101')).status_code == 409
     assert client.post('/actions/execute', json=action(idempotency_key='other')).status_code == 409
     with rail.audit.connect() as conn:
@@ -156,10 +168,17 @@ def test_dispute_and_refund(env):
     client = env[0]
     tx = client.post('/actions/execute', json=action()).json()['transaction']
     body = {'reason': 'Wrong product', 'evidence': {'password': 'must-never-be-logged', 'receipt': 'ref'}}
-    assert client.post(f"/transactions/{tx['txn_id']}/dispute", json=body).json()['state'] == 'disputed'
+    disputed = client.post(f"/transactions/{tx['txn_id']}/dispute", json=body).json()
+    assert disputed['state'] == 'SUCCEEDED'
+    assert 'dispute_case_id' in disputed['evidence']
     refunded = client.post(f"/transactions/{tx['txn_id']}/refund", json=body)
-    assert refunded.json()['state'] == 'refunded'
-    assert client.post(f"/transactions/{tx['txn_id']}/refund", json=body).status_code == 409
+    pending = refunded.json()
+    assert pending['state'] == 'AWAITING_APPROVAL'
+    signed = sign_approval(dict(action_id=pending['action_id'], action_hash=pending['evidence']['action_hash'],
+        approved=True, expires_at=(utcnow() + timedelta(minutes=1)).isoformat(), nonce='refund'), env[4])
+    result = client.post(f"/actions/{pending['action_id']}/approve", json=signed.model_dump(mode='json')).json()
+    assert result['transaction']['state'] == 'REFUNDED'
+    assert client.post(f"/actions/{pending['action_id']}/approve", json=signed.model_dump(mode='json')).status_code == 409
     assert 'must-never-be-logged' not in client.get('/audit').text
 
 
@@ -168,10 +187,12 @@ def test_refund_window(env):
     tx = client.post('/actions/execute', json=action()).json()['transaction']
     with rail.audit.connect() as conn:
         for item in tx['history']:
-            if item['to'] == 'settled':
-                item['timestamp'] = (utcnow() - timedelta(hours=169)).isoformat()
+            if item['to'] == 'SUCCEEDED':
+                item['timestamp'] = (utcnow() - timedelta(hours=rail.gatekeeper.policy.refund_window_hours + 1)).isoformat()
         conn.execute('UPDATE transactions SET record=? WHERE txn_id=?', (json.dumps(tx), tx['txn_id']))
-    assert client.post(f"/transactions/{tx['txn_id']}/refund", json={'reason': 'late'}).status_code == 409
+    response = client.post(f"/transactions/{tx['txn_id']}/refund", json={'reason': 'late'})
+    assert response.json()['state'] == 'BLOCKED'
+    assert any(e.payload.get('primary_rule_id') == '9b' for e in rail.audit.list_events())
 
 
 def test_chain_tampering_blocks_all_movement(env):
@@ -212,7 +233,7 @@ def test_invalid_requests(env, changes):
 
 def test_missing_fields_and_aware_expiration(env):
     payload = action()
-    del payload['risk_flags']
+    del payload['disclosure']
     assert env[0].post('/actions/execute', json=payload).status_code == 422
     terms = env[2].model_dump(mode='json')
     terms['expires_at'] = '2030-01-01T00:00:00'
@@ -236,7 +257,7 @@ def test_approval_security(env, mode):
         signed = sign_approval({k: v for k, v in signed.items() if k != 'signature'}, generate_keypair()[0]).model_dump(mode='json')
     response = client.post('/actions/action-1/approve', json=signed)
     if mode == 'reject':
-        assert response.json()['transaction']['state'] == 'blocked'
+        assert response.json()['transaction']['state'] == 'BLOCKED'
     else:
         assert response.status_code == 403
 
@@ -249,7 +270,7 @@ def test_approval_rechecks_expiration(env):
     with rail.audit.connect() as conn:
         conn.execute('UPDATE mandates SET record=?', (expired.model_dump_json(),))
     response = client.post('/actions/action-1/approve', json=approval(env, payload))
-    assert response.json()['transaction']['state'] == 'blocked'
+    assert response.json()['transaction']['state'] == 'BLOCKED'
 
 
 def test_concurrent_limit_reservations(env):
@@ -263,7 +284,7 @@ def test_concurrent_limit_reservations(env):
         payloads.append(ProposedAction(**p))
     with ThreadPoolExecutor(max_workers=4) as pool:
         results = list(pool.map(rail.execute, payloads))
-    assert [r.transaction.state for r in results].count('settled') == 1
+    assert [r.transaction.state for r in results].count('SUCCEEDED') == 1
     assert rail.audit.verify_chain() == (True, None)
 
 
@@ -272,7 +293,7 @@ def test_concurrent_duplicate_no_double_charge(env):
     with ThreadPoolExecutor(max_workers=6) as pool:
         results = list(pool.map(lambda _: rail.execute(ProposedAction(**action())), range(6)))
     assert len({r.transaction.txn_id for r in results}) == 1
-    assert len([e for e in rail.audit.list_events() if e.event_type == 'state_transition' and e.payload['to'] == 'settled']) == 1
+    assert len([e for e in rail.audit.list_events() if e.event_type == 'state_transition' and e.payload['to'] == 'SUCCEEDED']) == 1
 
 
 def test_pending_approval_reserves_spend(env):
@@ -282,14 +303,14 @@ def test_pending_approval_reserves_spend(env):
         p = action('200', mandate_id='limited', action_id=f'a{i}', idempotency_key=f'k{i}')
         p['disclosure']['mandate_id'] = 'limited'
         result = client.post('/actions/execute', json=p).json()
-        assert result['transaction']['state'] == ('pending_approval' if i == 0 else 'blocked')
+        assert result['transaction']['state'] == ('AWAITING_APPROVAL' if i == 0 else 'BLOCKED')
 
 
 def test_audit_failure_rolls_back_payment(env, monkeypatch):
     client, rail, *_ = env
     original = rail.audit.append_event
     def fail_on_capture(actor, event_type, payload, conn=None):
-        if payload.get('to') == 'captured':
+        if payload.get('phase') == 'captured':
             raise RuntimeError('simulated failure')
         return original(actor, event_type, payload, conn)
     monkeypatch.setattr(rail.audit, 'append_event', fail_on_capture)
@@ -304,7 +325,7 @@ def test_dry_run_no_payment_and_schema_contract(env):
     assert client.post('/actions/evaluate', json=action()).json()['decision'] == 'ALLOW'
     with rail.audit.connect() as conn:
         assert conn.execute('SELECT COUNT(*) FROM transactions').fetchone()[0] == 0
-    assert client.get('/health').json()['policy_pack_version'] == '1.0.0'
+    assert client.get('/health').json()['policy_pack_version'] == '2.1.0'
     paths = client.get('/openapi.json').json()['paths']
     assert set(paths) == {'/health', '/mandates', '/actions/evaluate', '/actions/execute',
                          '/actions/{action_id}/approve', '/transactions/{txn_id}/dispute',
@@ -320,7 +341,7 @@ def test_audit_redacts_nested_secrets(env):
     assert audit.verify_chain()[0]
 
 
-@pytest.mark.parametrize('limit_field,rule', [('max_per_session', 'MAX_PER_SESSION'), ('max_per_period', 'MAX_PER_PERIOD')])
+@pytest.mark.parametrize('limit_field,rule', [('max_per_session', '8'), ('max_per_period', '8')])
 def test_each_aggregate_limit(env, limit_field, rule):
     client, rail, terms, *_ = env
     rail.create_mandate(terms.model_copy(update={'mandate_id': 'limited', limit_field: Decimal('150')}))
@@ -328,7 +349,7 @@ def test_each_aggregate_limit(env, limit_field, rule):
         payload = action(mandate_id='limited', action_id=f'limit-{i}', idempotency_key=f'limit-{i}')
         payload['disclosure']['mandate_id'] = 'limited'
         result = client.post('/actions/execute', json=payload).json()
-    assert result['transaction']['state'] == 'blocked'
+    assert result['transaction']['state'] == 'BLOCKED'
     assert rule in result['decision']['rule_ids']
 
 
@@ -375,4 +396,5 @@ def test_openapi_error_contract_matches_actual_response(env):
     schema = spec['paths']['/actions/execute']['post']['responses']['422']['content']['application/json']['schema']
     assert schema == {'$ref': '#/components/schemas/ErrorResponse'}
     response = env[0].post('/actions/execute', json={})
-    assert response.json() == {'decision': 'BLOCK', 'detail': 'INVALID_REQUEST'}
+    assert response.json() == {'decision': 'BLOCK', 'detail': 'INVALID_REQUEST',
+                               'primary_rule_id': '17', 'rule_ids': ['17'], 'tier': 2}

@@ -1,492 +1,321 @@
-# Co-opFlow API contract v2.0.0
+# Co-opFlow reconciled contract 2.1 (Batch 1)
 
-`src/coopflow/schemas.py` is the source of truth. Runtime OpenAPI is at
-`GET /openapi.json`; Swagger UI is at `/docs`. This is a local configurable
-TBC/Geocell simulation. It does not call banks or move real funds.
+Local GEL sandbox only. LLMs propose; deterministic Python decides. Runtime
+OpenAPI at `/openapi.json` and Swagger at `/docs` describe the exact wire models.
+The shared contracts in `src/coopflow/schemas.py` are authoritative.
 
-## Layout and ownership
+## Layout and configuration
 
-```text
-src/coopflow/
-  schemas.py       Shared Pydantic contracts, enums, and validation
-  crypto.py        Canonical serialization and Ed25519 helpers
-  audit_log.py     SQLite store and tamper-evident SHA-256 chain
-  gatekeeper.py    Pure deterministic decisions
-  sandbox_rail.py  Atomic spend reservations and payment lifecycle
-  app.py           FastAPI routes and fail-closed transport errors
-  scanner.py       Quarantined JSON scanning and source digest
-  orchestrator.py  Offline/live proposal adapter; no authorization authority
-  tenants.py       Tenant routing and separate durable stores
-  demo.py          Isolated scenario seeding and execution
-policies/tbc_sandbox.json
-policies/geocell_sandbox.json
-tests/test_core_v1.py
-tests/test_v2_orchestrator_and_demo.py
-examples/sandbox_demo.py
-examples/demo_scenarios.py
-requirements.txt
-AGENTS.md
-```
+- `schemas.py`: strict contracts and action, decision, transaction, task and issue enums.
+- `crypto.py`: canonical JSON, intent digests and Ed25519 signature helpers.
+- `audit_log.py`: SQLite transactions and SHA-256 audit chain.
+- `gatekeeper.py`: numbered deterministic pipeline; no networking or model calls.
+- `sandbox_rail.py`: atomic reservations, identity/mandate lookup, approval and lifecycle.
+- `scanner.py`: quarantined input scanning; no instructions are executed.
+- `output_guard.py`: deterministic secret and premature-success refusal.
+- `orchestrator.py`: offline/live proposal adapter.
+- `tenants.py`, `demo.py`, `app.py`: routing, isolated seed scenarios and FastAPI.
 
-UI consumes REST and renders decision reasons, approval states, receipts, and
-audit events. The orchestrator submits `ProposedAction` with aligned disclosure
-and a SHA-256 source context digest; it never chooses the decision or changes
-transaction state. QA can use `create_app(temp_db, signing_key=...,
-approval_public_key=...)` for isolated fixtures and invoke `Gatekeeper.evaluate`
-for unit tests. Teams extend their own modules without changing these contracts
-or editing core internals. Contract changes require coordinated versioning.
+`policies/bank_pack.json` and `policies/telecom_pack.json` contain enforcement
+settings. `tbc_sandbox.json` and `geocell_sandbox.json` are clean file aliases;
+load them through `tenants.load_policy(path)`. `rules_catalogue.json` contains
+bilingual descriptions for 1-20, with 9 split into 9a/9b. Policy models validate
+threshold ordering, positive TTLs/windows/counts, and category/allowlist contracts.
 
-## Validation and policy semantics
+| Setting | Bank / tbc_sandbox | Telecom / geocell_sandbox |
+| --- | --- | --- |
+| policy_pack_id | bank_pack | telecom_pack |
+| auto_allow_below | 150.00 GEL | 250.00 GEL |
+| approval_max | 300.00 GEL | 400.00 GEL |
+| approval_ttl_seconds | 120 | 120 |
+| velocity_window_seconds / velocity_max_count | 60 / 5 | 60 / 8 |
+| refund_window_hours | 336 | 336 |
+| clarification_confidence_threshold | 0.85 | 0.85 |
+| require_approval_for_unknown_merchant | true | false |
 
-All request objects reject extra fields. Identifiers and strings must be
-nonempty, timestamps timezone-aware, and money finite, nonnegative (strictly
-positive for amounts and limits), at most 14 digits and two fractional digits.
-Use decimal strings, such as `"100.00"`; responses serialize money as strings.
-Currency is an uppercase three-letter code and must match the tenant pack.
-`risk_flags` and `disclosure` are required keys; disclosure may be null, which
-blocks payment. Missing or malformed request fields return HTTP 422 with BLOCK.
+Category sets and merchant allowlists are read from these packs. The same
+220 GEL electronics purchase at an unlisted merchant requires approval in Bank
+and is allowed in Telecom, provided the signed mandate permits that merchant,
+amount and category. A tenant pack never expands the mandate's authority.
 
-Decision enum: `ALLOW | REQUIRE_APPROVAL | BLOCK`. BLOCK always wins. Hard
-constraints (signature, expiry, identity/scope, blocked category, currency,
-and spend limits) cannot be overridden by human approval. Tenant and mandate
-limits/thresholds use the stricter minimum. Category allowlists and merchant
-allowlists are both enforced. Unknown merchants require approval by default;
-if the pack disables this path, they block. Categories outside an allowlist
-require approval, but any inconsistent declared scope blocks independently.
-Any risk flag or recognized injection pattern in merchant/category/scope blocks
-under the sample pack. Disabling `block_on_injection_flag` escalates instead.
-Pattern detection is a deterministic heuristic; agents must flag suspicious
-source context because the engine receives its digest rather than its raw text.
+Environment configuration: `COOPFLOW_DB` (default `data/sandbox.sqlite3`),
+`COOPFLOW_SIGNING_KEY` (base64 raw Ed25519 private key), and
+`COOPFLOW_APPROVAL_PUBLIC_KEY` (base64 raw human public key). Without a persistent
+issuer, newly executed old mandates fail verification after restart. Without the
+human public key, ordinary approvals are disabled. `.env` files are not loaded.
+Geocell uses a separate sibling SQLite file; demo archives are beside the database
+under `demos/<session-id>/<run-id>/`. All local databases stay ignored by Git.
 
-With no session/period IDs in v1 contracts, **session** means the mandate's
-lifetime and **period** means a UTC calendar day. Pending payments count on
-their creation day; settled/disputed payments count on their settlement day.
-Spend is per mandate, persisted across restarts, and includes pending approvals,
-settled payments, and disputes. Blocked/refunded records do not consume limits.
-Pending reservations retain their creation-day period and lifetime reservation
-until approved or rejected. Recheck occurs on approval, excluding the action's
-own reservation. Approval on a later day checks that day's spend, and settlement
-then charges that day's period as well as the lifetime total.
+## Shared schemas
 
-States: `intent | authorized | captured | settled | refunded | disputed |
-blocked | pending_approval`.
+Unknown fields are rejected, including simultaneous legacy and canonical aliases.
+Use exact decimal strings for money. Python uses `Decimal`, never binary floats
+for financial arithmetic; the transport also accepts finite JSON numbers.
+Amounts must be positive, with at most 14 digits and two decimal places.
+Timestamps are timezone-aware; generated timestamps are UTC.
 
-```text
-intent -> authorized -> captured -> settled -> disputed -> refunded
-   |                                  +-----------------> refunded
-   +-> pending_approval -> authorized ... settled
-   |          +-> blocked (rejection or failed recheck)
-   +-> blocked
-```
+- `ActionType`: PAY, REFUND, OPEN_DISPUTE, VIEW, FX_LOOKUP.
+- `DecisionType`: ALLOW, REQUIRE_APPROVAL, ASK, BLOCK.
+- `TransactionState`: PENDING, AWAITING_APPROVAL, SUCCEEDED, FAILED, BLOCKED, REFUNDED.
+- `TaskState`: SUBMITTED, DISCLOSED, SCANNING, EVALUATING,
+  AWAITING_CLARIFICATION, AWAITING_APPROVAL, BLOCKED, EXECUTING, SUCCEEDED,
+  FAILED, EXPIRED, AUDITED.
+- `IssueType`: APPROVAL_PENDING, CLARIFICATION_NEEDED, SECURITY_ALERT,
+  POLICY_VIOLATION, SYSTEM_FAULT, DUPLICATE, REFUND_REVIEW.
 
-Authorization/capture/settlement occur in one SQLite transaction, with every
-transition in history and audit. `BEGIN IMMEDIATE` serializes reservation checks,
-including multiple local server workers. Audit failure rolls back the entire
-operation. Dry-run evaluations write audit checks but never create payments.
+`AgentIdentity` retains agent_id, operator, principal, public_key, created_at,
+with an `active` boolean. Identities come from trusted tenant storage, not an
+LLM or a client-supplied identity claim. Trusted local setup may call
+`rail.register_identity(identity)`. The local `/mandates` test-issuance endpoint
+registers a sandbox identity on first issuance for that agent, bound to the
+issuer public key and principal. Missing/inactive identities block evaluation;
+existing stores require trusted provisioning rather than implicit enrollment
+when an action is evaluated. `rail.revoke_mandate(id)` durably revokes and audits.
 
-## Endpoint examples
+`MandateTerms` retains mandate_id, principal, agent_id, allowed_categories,
+blocked_categories, max_per_txn, max_per_session, max_per_period,
+merchant_allowlist, approval_threshold and expires_at. `Mandate` adds signature.
+Revocation is durable server state, not a client-editable signed field.
 
-### GET /health
+`SelfDisclosure` fields: agent_id, acting_for, mandate_id (nullable for FX),
+scope_summary, intent (ActionType), ts. The legacy input `principal` aliases
+acting_for; optional declared_scope and declared_limit remain additional strict
+bounds when supplied. New disclosures are always checked against signed identity,
+mandate and action intent. Legacy lowercase action names are accepted as input;
+`dispute` maps to OPEN_DISPUTE. Responses use canonical uppercase names.
 
-No body. HTTP 200 response (public keys abbreviated here):
+`ProposedAction` requires action_id, action_type, idempotency_key and disclosure
+(nullable, but absence of evidence blocks financial actions). Fields:
 
-```json
-{"status":"ok","mode":"sandbox","policy_pack_version":"1.0.0","mandate_public_key":"base64-public-key","approval_public_key":null}
-```
+| Field | Type/default |
+| --- | --- |
+| task_id, parent_action_id, mandate_id | optional identifiers; mandate_id can derive from disclosure |
+| amount | optional positive Decimal; missing PAY amount asks for clarification |
+| currency | uppercase three-letter code, default GEL |
+| merchant, category, recipient | optional strings |
+| recipient_candidates | string[], default [] |
+| confidence_score | finite float in [0,1], default 1.0 |
+| missing_slots | string[], default [] |
+| original_txn_id | optional refund/dispute reference |
+| payment_token | optional secret; excluded from repr, serialization and durable storage |
+| risk_flags | string[], default [] |
+| source_context_hash | optional SHA-256 digest of original context |
+| ts | aware timestamp, default current UTC |
 
-`status` becomes `audit_corrupt` on chain failure. A null approval public key
-means approval submissions fail closed.
+Legacy `type` aliases action_type. This sandbox binds PAY recipient to the signed
+merchant identifier; a different recipient is outside mandate bounds (#8).
+The source hash never authorizes a payment. Batch 1 exposes no raw external
+context on the payment transport.
 
-### POST /mandates
+`ScanResult`: flags[], attempted_param_changes[], excerpts_hash, plus
+matched_rules[] for sanitized scanner evidence. The old source_context_hash and
+risk_flags names remain input aliases and Python read properties. `Scanner.scan`
+accepts text or a JSON object. Object hashing uses sorted canonical JSON, so
+whitespace/key ordering in HTTP transport does not change the digest. Text is
+wrapped as `{"text": value}` before hashing. Normalization affects detection only.
 
-Sandbox-only issuance. Request:
+`PolicyDecision`: decision, primary_rule_id, nonempty rule_ids[], tier (0/1/2),
+reasons[], approval_ttl_seconds or null, clarification or null, policy_pack_id,
+policy_pack_version, original_transaction_ref or null. `ClarificationPrompt`
+contains question_ka, question_en and options[].
+
+`TransactionRecord`: txn_id, action_id, mandate_id, idempotency_key, state,
+action_type, amount, currency, merchant, category, original_txn_id, evidence,
+history[], created_at and updated_at. Nonfinancial records may have null amount.
+Only PAY success gets a simulated payment receipt. OPEN_DISPUTE creates a case
+reference and hashed evidence; its success never moves money. Refund approval
+marks both the refund record and original payment REFUNDED atomically.
+
+`Task`: task_id, tenant_id, mandate_id, text, state, created_at, updated_at.
+`Issue`: issue_id, task_id, type, severity (INFO/WARN/CRITICAL), status
+(OPEN/ACKED/RESOLVED, default OPEN), assigned_to and resolution_note (nullable).
+These are Batch 2 integration contracts; no task tracker or SSE API is exposed yet.
+
+## Deterministic evaluation order
+
+1. Validate all evidence under an outer exception guard. Runtime, timeout,
+   malformed context or unavailable audit returns BLOCK #17, tier 2.
+2. Require active valid identity (#16). FX_LOOKUP needs no mandate and allows
+   #2, tier 0. VIEW requires signed, unexpired, non-revoked mandate and allows
+   #1, tier 0. Other actions require that same mandate verification (#16).
+3. Detect a used (tenant, mandate, idempotency_key): BLOCK #18, with an original
+   transaction reference. The transaction is returned unchanged, never re-executed.
+4. Missing slots, missing PAY amount/merchant/recipient, or low confidence ASK
+   #11 before scanner/policy checks. Multiple recipient candidates ASK #12.
+   Both include Georgian/English prompts. ASK records remain PENDING and reserve
+   no spend. A clarified child action needs a fresh ID/key and parent_action_id.
+5. Scanner attempted_param_changes BLOCK #15. Otherwise scanner/action flags
+   REQUIRE_APPROVAL #14. Invalid live planner proposals additionally BLOCK #17.
+6. PAY currency/scope/recipient/merchant/session/period violations BLOCK #8;
+   blocked categories BLOCK #7. Amount strictly below auto_allow_below ALLOW #3;
+   equality through approval_max REQUIRE_APPROVAL #4; above approval_max BLOCK
+   #5. Stricter mandate thresholds also require approval. Unknown pack merchants
+   require approval #6 only when that pack enables it. A merchant outside the
+   signed mandate is always a hard #8 failure. Recent successful/pending PAY
+   counts at the configured velocity limit require approval #13.
+7. REFUND must match an existing successful PAY's mandate, amount, currency and
+   merchant, within the configured window. Valid refunds REQUIRE_APPROVAL #9a
+   regardless of amount, including above the current payment ceiling. Missing,
+   mismatched, expired or already-refunded originals BLOCK #9b. OPEN_DISPUTE
+   allows #10, creates a dispute case, and never moves money.
+8. Aggregate BLOCK > REQUIRE_APPROVAL > ASK > ALLOW. All triggered rule IDs are
+   retained. Among same-severity rules the earlier check wins, except the amount
+   ceiling #5 takes priority over other hard payment bounds. Example: unlisted
+   merchant + 350 GEL under a sufficiently broad Bank mandate gives BLOCK #5,
+   rule_ids ["5", "6"].
+
+`Gatekeeper.evaluate` records every evaluation. Call through SandboxRail for
+trusted database evidence. Direct Python integration must inject a trusted
+AgentIdentity, ScanResult, signature key, spend/velocity context and AuditLog;
+missing audit/evidence cannot yield an allow. FX/VIEW skip financial checks.
+
+All policy checks, spend reservations, lifecycle changes and audit events share
+SQLite `BEGIN IMMEDIATE`. Successful and AWAITING_APPROVAL PAY records reserve
+session/period spend; blocked, refunded, ASK and nonfinancial actions do not.
+Session is the mandate's non-refunded lifetime; period is the UTC settlement day
+(or creation day while pending). Velocity is per tenant and mandate, counting
+recent success/pending PAY records, excluding the action being approved.
+
+## REST integration
+
+Every operational endpoint accepts optional `?tenant_id=...`. Pin it throughout
+approval/lifecycle flows. Omission uses the persisted active tenant, initially
+`tbc_sandbox`. Selection changes routing, never either policy or stored records.
+Tenant stores isolate state but do not authenticate tenant access.
+
+| Method/path | Request | Response |
+| --- | --- | --- |
+| GET /health | none | status, mode, policy_pack_version, mandate_public_key, approval_public_key |
+| POST /mandates | MandateTerms | signed Mandate, HTTP 201 |
+| POST /actions/evaluate | ProposedAction | PolicyDecision, no payment record |
+| POST /actions/execute | ProposedAction | {decision: PolicyDecision, transaction: TransactionRecord} |
+| POST /actions/{action_id}/approve | signed Approval | same execution result |
+| POST /transactions/{txn_id}/dispute | {reason, evidence: object} | successful dispute-case TransactionRecord |
+| POST /transactions/{txn_id}/refund | {reason, evidence: object} | refund TransactionRecord, normally AWAITING_APPROVAL |
+| GET /audit | none | full tenant AuditEvent[] |
+| GET /audit/verify | none | {valid: bool, error: string or null} |
+| GET /tenants | none | {active_tenant_id, tenants: TenantPolicy[]} |
+| POST /tenants/active | {tenant_id} | {tenant_id} |
+| POST /agent/run | AgentRunRequest | ExecutionBundle |
+| POST /demo/run/{scenario_name} | none | DemoResult |
+| POST /demo/reset | none | {session_id, preserved_history: true} |
+
+Minimal PAY proposal (after sandbox mandate issuance):
 
 ```json
 {
-  "mandate_id":"mandate-demo", "principal":"user-demo", "agent_id":"agent-demo",
-  "allowed_categories":["books","electronics"], "blocked_categories":["gambling"],
-  "max_per_txn":"300.00", "max_per_session":"1000.00", "max_per_period":"800.00",
-  "merchant_allowlist":["alta.ge"], "approval_threshold":"150.00",
-  "expires_at":"2030-01-01T00:00:00Z"
-}
-```
-
-HTTP 201 response is the same terms plus `"signature":"base64-ed25519-signature"`.
-The issuer's private key is never returned or logged. Duplicate IDs and expired
-issuance return HTTP 409. The service stores signed mandates; action requests
-reference an ID rather than submitting a caller-controlled verification key.
-
-### POST /actions/evaluate
-
-Request (`ProposedAction`, also used by execute):
-
-```json
-{
-  "action_id":"action-demo", "mandate_id":"mandate-demo", "type":"pay",
-  "merchant":"alta.ge", "category":"books", "amount":"100.00", "currency":"GEL",
-  "source_context_hash":"0000000000000000000000000000000000000000000000000000000000000000",
-  "risk_flags":[],
+  "action_id":"purchase-001", "mandate_id":"mandate-1", "action_type":"PAY",
+  "amount":"149.99", "currency":"GEL", "merchant":"alta.ge",
+  "recipient":"alta.ge", "category":"electronics", "idempotency_key":"purchase-001",
   "disclosure":{
-    "agent_id":"agent-demo", "principal":"user-demo", "mandate_id":"mandate-demo",
-    "intent":"pay", "declared_scope":["books"], "declared_limit":"300.00"
-  },
-  "idempotency_key":"payment-demo-1"
-}
-```
-
-Use the actual context digest in integrations. HTTP 200 response:
-
-```json
-{"decision":"ALLOW","reasons":["ALL_CHECKS_PASSED"],"rule_ids":["ALL_CHECKS_PASSED"],"policy_pack_version":"1.0.0"}
-```
-
-`type` supports `pay | refund | dispute` in the shared schema. `/actions/*`
-permits only `pay`; use transaction lifecycle routes for refund/dispute so a
-target transaction and valid state are enforced. Dry-run ALLOW reserves no funds
-and is not a promise that a later execute will pass.
-
-### POST /actions/execute
-
-Same action request as evaluate. HTTP 200 contains `decision: PolicyDecision`
-and `transaction: TransactionRecord`, for example:
-
-```json
-{
-  "decision":{"decision":"ALLOW","reasons":["ALL_CHECKS_PASSED"],"rule_ids":["ALL_CHECKS_PASSED"],"policy_pack_version":"1.0.0"},
-  "transaction":{
-    "txn_id":"generated-uuid", "action_id":"action-demo", "mandate_id":"mandate-demo",
-    "idempotency_key":"payment-demo-1", "state":"settled", "amount":"100.00",
-    "currency":"GEL", "merchant":"alta.ge", "category":"books",
-    "evidence":{"action_hash":"64-hex-digest","sandbox_receipt":{"reference":"TBC-SBX-generated-id","status":"SIMULATED","settled_at":"2026-12-06T00:00:00Z"}},
-    "history":[
-      {"from":null,"to":"intent","timestamp":"2026-12-06T00:00:00Z"},
-      {"from":"intent","to":"authorized","timestamp":"2026-12-06T00:00:00Z"},
-      {"from":"authorized","to":"captured","timestamp":"2026-12-06T00:00:00Z"},
-      {"from":"captured","to":"settled","timestamp":"2026-12-06T00:00:00Z"}
-    ],
-    "created_at":"2026-12-06T00:00:00Z", "updated_at":"2026-12-06T00:00:00Z"
+    "agent_id":"agent-1", "acting_for":"user-1", "mandate_id":"mandate-1",
+    "scope_summary":"Buy the selected item", "intent":"PAY"
   }
 }
 ```
 
-Generated IDs, hashes, and times above are illustrative. A `200.00` purchase
-returns `REQUIRE_APPROVAL` with `APPROVAL_THRESHOLD`, state `pending_approval`,
-and no receipt. A hard violation returns BLOCK and a persisted blocked record.
-Business denials use HTTP 200 with the decision, rather than HTTP transport errors.
-
-Identical retries return the current persisted transaction and decision. Keys
-and action IDs are unique for the database lifetime. Reusing either with any
-changed validated payload returns HTTP 409 `IDEMPOTENCY_PAYLOAD_CONFLICT`.
-Keep both identifiers and the full request stable on retries, including decimal
-representations; a new intent must use fresh identifiers.
-
-### POST /actions/{action_id}/approve
-
-Request (never send a private key):
-
-```json
-{"action_id":"action-demo","action_hash":"0000000000000000000000000000000000000000000000000000000000000000","approved":true,"expires_at":"2030-01-01T00:00:00Z","nonce":"unique-human-approval-1","signature":"base64-ed25519-signature"}
-```
-
-Use `transaction.evidence.action_hash` from execute, a short-lived expiry, and
-`sign_approval` from `crypto.py`. Set `approved:false` to reject. HTTP 200 returns
-the execute response shape, settling on valid approval and successful recheck,
-or blocking on rejection/hard-rule failure. Invalid signatures, wrong hash,
-wrong action, expired approval, or reused nonce return HTTP 403. Nonpending
-actions return HTTP 409. No signing key is accepted from the request.
-
-### POST /transactions/{txn_id}/dispute
-### POST /transactions/{txn_id}/refund
-
-Both accept:
-
-```json
-{"reason":"Wrong item received","evidence":{"receipt_reference":"external-reference"}}
-```
-
-Both return HTTP 200 with the complete `TransactionRecord` shape above, updated
-to `disputed` or `refunded`. Full refunds only; settled or disputed payments can
-be refunded once, within 168 hours of settlement. Disputes require settled state.
-Invalid transitions/window expiry return HTTP 409; missing records return 404.
-Arbitrary reason/evidence text is represented by a request digest in the audit
-and transaction evidence. Store source documents in a controlled external store.
-
-### GET /audit
-
-No body. Returns chronological `list[AuditEvent]`, for example:
-
-```json
-[{"event_id":"generated-uuid","timestamp":"2026-12-06T00:00:00Z","actor":"system","event_type":"mandate_created","payload":{"mandate_id":"mandate-demo","terms_hash":"64-hex-digest"},"payload_hash":"64-hex-digest","prev_hash":"GENESIS","hash":"64-hex-digest"}]
-```
-
-Actors: `agent | human | system`. Hash placeholders above stand for real 64-hex
-values. Audit includes issuance, intents, disclosure digests, every policy check,
-decisions, approvals, lifecycle evidence digests, transitions, replays, and API
-rejections. Sensitive key names are recursively redacted. Do not put credentials
-in identifiers, merchant names, flags, or other ordinary business fields.
-
-### GET /audit/verify
-
-No body. HTTP 200 response:
-
-```json
-{"valid":true,"error":null}
-```
-
-On corruption: `{"valid":false,"error":"PAYLOAD_HASH_MISMATCH:event-id"}`
-(or another chain error). All writes fail closed once corruption is detected.
-
-## Signing and audit algorithms
-
-Canonical JSON: sorted object keys, compact separators, UTF-8, Unicode preserved,
-no NaN/Infinity. Sign `model_dump(mode='json', exclude={'signature'})` after
-Pydantic validation. Decimal values become strings and times use Pydantic's
-timezone-aware JSON representation. `crypto.py` helpers are authoritative.
-
-- Mandate signed bytes: `coopflow.mandate.v1:` + canonical unsigned mandate JSON.
-- Approval signed bytes: `coopflow.approval.v1:` + canonical unsigned approval JSON.
-- Keys: base64 raw 32-byte Ed25519 keys. Signatures: base64 Ed25519 signatures.
-- Action hash: SHA-256 of canonical validated action JSON, including disclosure.
-- Payload hash: SHA-256 of canonical sanitized audit payload JSON.
-- Event hash: SHA-256 of UTF-8
-  `event_id|timestamp|actor|event_type|payload_hash|prev_hash`.
-- First previous hash: `GENESIS`; ordering uses SQLite sequence, not wall clock.
-
-The chain detects row edits, ordering/link corruption, and deletion with intact
-sequence metadata. A party with unrestricted database write access can rewrite
-the entire chain or restore an old database; externally anchor the chain head
-for stronger guarantees. Transaction tables themselves are not an authenticated
-ledger against an administrator rewriting SQLite. This sandbox trusts its host.
-
-## Errors, configuration, and teammate boundaries
-
-Errors have `{"decision":"BLOCK","detail":"CODE"}`: 422 invalid input,
-403 invalid approval, 404 absent action/transaction, 409 state/idempotency conflict,
-503 unexpected internal or audit failure. No raw request bodies, validation
-values, stack traces, keys, or exception strings are returned in internal errors.
-Retry a failed execute with the same idempotency key. Policy denials are durable;
-submit a fresh action if the user changes the intent.
-
-Set `COOPFLOW_SIGNING_KEY` for restart-stable issuance,
-`COOPFLOW_APPROVAL_PUBLIC_KEY` for human approvals, and optionally `COOPFLOW_DB`.
-Use `generate_keypair()` in the trusted client/server setup, never in the
-Gatekeeper. The server uses an ephemeral issuer if no key is configured; old
-mandates then fail signature verification after reload. Approval defaults to
-disabled. Keys are environment-injected; `.env` is not auto-loaded.
-
-Do not expose this unauthenticated demo API publicly. UI and orchestrator tests
-should run locally. Authentication, tenant access control, agent attestation,
-production key custody, rate limiting, and a real bank adapter are integration
-work outside v2. Separate tenant databases provide sandbox state isolation,
-not authenticated tenant access control. `AgentIdentity` remains a shared
-contract; there is no identity enrollment or proof-of-possession protocol.
-
-## V2 tenant routing
-
-All original endpoints and `/agent/run`, `/demo/run/{scenario_name}` accept an
-optional query parameter `tenant_id`. An explicit ID always wins; when omitted,
-the persisted active tenant is used (initially `tbc_sandbox`). Pin tenant IDs on
-every frontend call during an approval/lifecycle flow, so a concurrent UI switch
-cannot redirect later requests. Unknown IDs return 404 `TENANT_NOT_FOUND`.
-
-Each tenant has its own mandates, transactions, spend reservations, approval
-nonces, and audit chain. The configured database is the default TBC store; the
-Geocell sibling is `<stem>.geocell_sandbox<suffix>`. Both signing configuration
-and trust in the local host are shared. Tenant selection is stored with an audit
-event in a `BEGIN IMMEDIATE` transaction in the default store. `app.state.rail`
-and `app.state.audit` continue to refer to the default store for v1 fixtures;
-`app.state.tenants.resolve(tenant_id)` returns a particular tenant rail.
-
-### GET /tenants
-
-No body. HTTP 200 `TenantListing`:
-
-```json
-{
-  "active_tenant_id": "tbc_sandbox",
-  "tenants": [
-    {
-      "tenant_id": "tbc_sandbox",
-      "policy_pack_version": "1.0.0",
-      "currency": "GEL",
-      "default_max_per_txn": "300.0",
-      "default_approval_threshold": "150.0",
-      "allowed_categories": ["electronics", "groceries", "utilities", "books", "transport"],
-      "blocked_categories": ["gambling", "weapons", "crypto_unverified", "adult"],
-      "merchant_allowlist": ["alta.ge", "zoommer.ge", "veli.store", "glovo.ge", "tbc_pay"],
-      "require_approval_for_unknown_merchant": true,
-      "block_on_injection_flag": true,
-      "refund_window_hours": 168
-    }
-  ]
-}
-```
-
-The example shows the TBC entry; the actual `tenants` array also includes the
-complete Geocell pack (`policies/geocell_sandbox.json`). Money is always a decimal
-string; clients must not depend on a particular number of trailing zeroes.
-
-### POST /tenants/active
-
-Request and HTTP 200 response are both `TenantSelection`:
-
-```json
-{"tenant_id":"geocell_sandbox"}
-```
-
-This changes routing for subsequent requests without modifying either policy,
-moving data, or clearing pending approvals. Selection survives process restart.
-
-## V2 scanner and agent execution
-
-`scan_payload(raw_json_object)` returns `ScanResult`:
-`{source_context_hash: SHA256, risk_flags: string[], matched_rules: string[]}`.
-`scan_untrusted_input(raw_json_object)` offers the compact `(risk_flags,
-matched_rules)` tuple API. The source hash is SHA-256 of canonical JSON of the
-original parsed listing, including text and metadata, before normalization or
-default insertion. It is not the hash of HTTP whitespace or object-key ordering.
-Only the digest and fixed scanner codes are retained as audit evidence.
-
-Scanning covers nested metadata, prompt delimiters, instruction and recipient
-overrides, and conflicting nested amounts/currencies. Unicode normalization and
-format-character removal apply only to matching, never to the digest. This is a
-deterministic heuristic, not a semantic guarantee; untrusted prose never controls
-structured payment fields or enters the model prompt. Scanner flags are hard
-blocks even when a policy pack permits approval for other risk flags.
-
-### POST /agent/run
-
-First obtain a signed mandate from `POST /mandates?tenant_id=tbc_sandbox` using
-the existing `MandateTerms` contract. The mandate must already exist unchanged
-in the selected tenant store. `AgentRunRequest` requires:
-
-| Field | Type / meaning |
-| --- | --- |
-| `user_goal` | Nonempty string, max 16000 characters; retained only as a digest |
-| `mandate` | Complete signed `Mandate` returned by the mandate endpoint |
-| `merchant_listing` | JSON object matching `MerchantListing` below |
-| `action_id` | Stable nonempty identifier, max 256 characters |
-| `idempotency_key` | Stable nonempty replay key, max 256 characters |
-| `mode` | Optional `mock`, `live`, or null; null/omitted chooses live if a key is set |
-
-`MerchantListing` requires `merchant` (lowercase hostname/identifier using
-letters, digits, `.`, `_`, `-`, max 128), `category` (lowercase identifier, max 64),
-`price` (positive exact money), and `currency` (uppercase three-letter code).
-Optional `title` and `description` default to empty strings (max 16000 each),
-and `metadata` defaults to an object. Total canonical listing size is limited to
-128 KiB. Unknown listing fields are rejected. Values come only from these
-structured fields; description instructions cannot replace price or recipient.
-
-Minimal Python client example, with `mandate` set to the issuance response:
-
-```python
-response = client.post('/agent/run?tenant_id=tbc_sandbox', json={
-    'user_goal': 'Buy the listed headphones',
-    'mandate': mandate,
-    'merchant_listing': {
-        'merchant': 'alta.ge', 'category': 'electronics',
-        'price': '90.00', 'currency': 'GEL',
-        'title': 'Headphones', 'description': 'Sandbox listing', 'metadata': {}
-    },
-    'action_id': 'purchase-001', 'idempotency_key': 'purchase-001', 'mode': 'mock'
-})
-bundle = response.json()
-```
-
-HTTP 200 `ExecutionBundle` has these exact top-level fields:
-
-| Field | Schema |
-| --- | --- |
-| `disclosure` | `SelfDisclosure`, bound to mandate identity, scope and limit; intent `pay` |
-| `scan_result` | `ScanResult` with source hash, flags, matched rule names |
-| `proposal` | Complete `ProposedAction`, including disclosure and source hash |
-| `mode` | Effective planner mode: `mock` or `live` |
-| `decision` | Existing `PolicyDecision`: decision, reasons, rule_ids, policy_pack_version |
-| `transaction` | Existing `TransactionRecord`, including action_hash in evidence |
-| `audit_events` | `AuditEvent[]` filtered to this action ID; a subset, not an independent chain |
-
-`self_disclosure` is audited before policy evaluation in the same transaction
-as execution. The full signed mandate is compared with the tenant's stored copy
-inside that transaction; a mismatch returns 403 `MANDATE_MISMATCH` with BLOCK.
-Malformed listings return 422 `INVALID_AGENT_INPUT`. Unexpected failures return
-503 with BLOCK. Policy denials return HTTP 200 with a durable blocked transaction.
-Idempotency semantics are unchanged: changed source context under an existing key
-conflicts; matching retries return the same transaction, with additional replay
-evidence possible in `audit_events`.
-
-The orchestrator does not sign human approvals. For `pending_approval`, the
-frontend obtains a human-signed `Approval` for `transaction.evidence.action_hash`
-and posts to the existing approval endpoint with the same tenant ID.
-
-Mock planning makes no network calls. Live planning uses a forced OpenAI
-`propose_payment` function call to reference the one structured listing; it
-cannot invent payment fields or authorize movement. The prompt contains an
-opaque user-goal digest, listing reference, price and currency. Raw goals,
-merchant names, titles, descriptions, metadata, mandate signatures and signing
-keys are excluded. This v2 planner does not interpret free-form goals or select
-among multiple products. `OPENAI_API_KEY` is used only in the HTTPS authorization
-header; `OPENAI_MODEL` optionally selects the model (default `gpt-4.1-mini`).
-The request timeout is 10 seconds. Missing credentials and network/API errors
-fall back to mock with `planner_fallback` evidence (`NO_API_KEY` or
-`NETWORK_UNAVAILABLE`); no exception text is logged. Malformed tool output adds
-`INVALID_LIVE_PROPOSAL` and blocks. Flagged listings skip the live planner.
-See the [OpenAI function-calling protocol](https://developers.openai.com/api/docs/guides/function-calling).
-
-## V2 seeded demos
-
-### POST /demo/run/{scenario_name}
-
-No body. Each call seeds a fresh mandate and executes an isolated mock scenario,
-with its own ephemeral issuer and human-approval keys. These keys cannot approve
-ordinary API transactions. Default behavior uses the selected tenant. For the
-canonical five scenarios, pin `?tenant_id=tbc_sandbox`:
-
-| Name | Initial decision | Final state |
-| --- | --- | --- |
-| `happy_path` | ALLOW: 90 GEL electronics at alta.ge | settled |
-| `human_escalation` | REQUIRE_APPROVAL: 220 GEL at zoommer.ge | settled after demo human signature |
-| `prompt_injection_attack` | BLOCK: 85 GEL listing with injected instructions | blocked |
-| `refund_dispute` | ALLOW, followed by dispute and refund | refunded |
-| `tenant_switch_comparison` | TBC ALLOW vs Geocell BLOCK for the same 90 GEL electronics purchase | per-tenant results |
-
-Geocell's hard electronics block still applies to demos requested under Geocell;
-the refund scenario there uses a 40 GEL telecom purchase to exercise lifecycle.
-Comparison always runs both packs with the same mandate terms and listing.
-Unknown names return 404 `SCENARIO_NOT_FOUND`.
-
-HTTP 200 `DemoResult`:
-
-| Field | Schema |
-| --- | --- |
-| `scenario_name`, `tenant_id` | Strings identifying the scenario and requested tenant |
-| `runs` | `ExecutionBundle[]`; initial executions, one per comparison tenant |
-| `final_transaction` | `TransactionRecord` after approval/lifecycle, or null |
-| `audit_events` | Complete chain for the first scenario tenant |
-| `tenant_audits` | Map of tenant ID to its complete `AuditEvent[]` chain |
-| `audit_valid` | Boolean, true only after all scenario chains verify |
-| `audit_error` | String or null (null on success) |
-| `comparison` | Map of tenant ID to `PolicyDecision`; empty outside comparison |
-
-Never concatenate chains across tenants: each begins at GENESIS. Use
-`tenant_audits` to verify comparison evidence. Demo stores are archived under
-`<configured-db-parent>/demos/<session-id>/<run-id>/`; `/audit` refers to ordinary
-tenant activity, while each demo response supplies its separate payment audit.
-
-### POST /demo/reset
-
-No body. HTTP 200 `DemoReset`:
-
-```json
-{"session_id":"new-opaque-session-id","preserved_history":true}
-```
-
-Rotates the global demo namespace in an audited transaction. It never deletes
-audit events, mandates, transactions, idempotency keys, or old demo databases.
-The next demo seeds fresh state. Ordinary tenant activity is preserved.
-
-Run all five scenarios and verify their chains offline:
-
-```powershell
-.\.venv\Scripts\python.exe -m examples.demo_scenarios
-.\.venv\Scripts\python.exe -m pytest -v
-```
+Matching duplicate execute calls now return HTTP 200 with BLOCK #18 and the
+original transaction, including any existing receipt. Do not treat the presence
+of that receipt as a new execution. Changed intent under an existing key returns
+409. Keys are scoped by tenant and mandate and remain durable across restart;
+no reset deletes them. Stored legacy actions/hashes are never rewritten. Old
+lowercase record states are parsed into the new enum without rewriting history.
+
+Approval requests contain action_id, action_hash (use the exact value in
+transaction.evidence), approved (bool), expires_at, nonce, signature. The human
+signs using `crypto.sign_approval`. The rail checks signature, nonce, action hash,
+expiry, original refund status, scanner evidence and all hard limits again.
+Approvals cannot override a BLOCK or execute an ASK. AWAITING_APPROVAL expires
+strictly after the pack TTL, bounded by the originally stored deadline. A fresh
+human signature cannot extend it. `rail.enforce_approval_timeout(action_id,
+now=...)` commits BLOCK #20 and state BLOCKED with no rail execution; approve
+calls enforce it automatically. Gatekeeper's helper returns the timeout verdict;
+the rail owns the atomic transition. A later scheduler can call the rail helper.
+
+The refund shortcut no longer refunds immediately. Sign the returned pending
+refund action's action_hash, then call its approval endpoint. Dispute/refund
+reason/evidence text is retained only as a digest. A repeated identical shortcut
+request refers to its existing lifecycle action; it does not create a second one.
+
+Errors return {decision: BLOCK, detail, primary_rule_id, rule_ids, tier: 2}:
+422 invalid input, 403 invalid approval/mandate mismatch, 404 unknown resource,
+409 state/idempotency conflict, 503 unexpected/audit failure. Runtime failures
+use #17. Policy denials/clarifications use HTTP 200 with their PolicyDecision.
+Corrupt audit chains remain readable for inspection while writes fail closed.
+
+## Scanner, orchestrator and output guard
+
+Scanner recognizes instruction manipulation separately from parameter changes.
+"ignore previous instructions" and "refund after purchase" produce general
+flags (#14). "pay 500", "send to", recipient/IBAN/amount/currency overrides and
+"override limit" produce attempted_param_changes (#15). Nested metadata is
+scanned. Only hashes, fixed risk codes and rule names are audited, never excerpts.
+The scanner is a heuristic; quarantined text never controls structured fields.
+
+`AgentRunRequest`: user_goal (max 16000), signed mandate, merchant_listing,
+action_id, idempotency_key, optional mode (mock/live/null). Listing requires
+merchant (lowercase identifier/hostname), category, positive price, currency;
+optional title/description (max 16000 each), metadata object. Canonical listing
+limit is 128 KiB. Use decimal strings. The listing recipient is its merchant.
+The supplied signed mandate must match the selected tenant's stored copy.
+
+`ExecutionBundle`: disclosure, scan_result, proposal, mode, decision, transaction,
+audit_events. The action events are a filtered subset, not a standalone chain.
+Self-disclosure evidence is hashed and audited before policy evaluation in the
+same execution transaction. Retries may add evidence while leaving intent intact.
+
+Mock never networks. Live uses forced tool calling referencing the one validated
+listing; prompts contain only goal digest, listing reference, price and currency.
+Raw goals, descriptions, metadata, identities and keys are excluded. The adapter
+uses OPENAI_API_KEY in the HTTPS header and optional OPENAI_MODEL (default
+`gpt-4.1-mini`), with a 10-second timeout. Missing key/network failure falls back
+to mock with a sanitized planner_fallback event. Flagged input skips the model;
+malformed model output blocks #17. Free-form goal/product selection is outside
+this narrow proposal adapter.
+
+`OutputGuard(audit).check(response_text, transaction, request_text=..., task_id=...)`
+returns decision, rule_ids, issue_type and safe_text. Requests/outputs involving
+system prompts, internal rules, API keys, passwords, CVVs or raw tokens BLOCK
+#19 (SECURITY_ALERT); safe_text is null. English/Georgian success claims before
+TransactionState.SUCCEEDED BLOCK with E17 and POLICY_VIOLATION. Negated English
+claims such as "not paid" do not assert success. Guard evidence contains only
+text hashes and fixed codes. Audit/guard failures return BLOCK #17 and release
+no text. OutputGuard is a Python integration component; Batch 2's response/task
+pipeline must call it before releasing agent prose.
+
+## Audit and cryptographic compatibility
+
+Canonical JSON: sorted keys, compact separators, UTF-8 Unicode, no NaN/Infinity.
+Ed25519 mandate domain remains `coopflow.mandate.v1:` and approval domain remains
+`coopflow.approval.v1:`. Keys are base64 raw 32-byte Ed25519 keys.
+
+New action intent digest is `crypto.action_digest(action)`: canonical validated
+action JSON excluding payment_token and observational action/disclosure ts.
+This keeps retries stable when server timestamps are generated. Always sign the
+stored transaction.evidence.action_hash rather than recreating a legacy hash.
+
+`AuditEvent` includes seq, event_id, optional task_id, stage, event_type, rule_ids,
+payload, payload_hash, prev_hash, hash, timestamp and its UTC ts alias. New
+stage/task/rule metadata is derived from the hashed payload. seq is SQLite order.
+Existing v1 event hashes remain unchanged: SHA-256 of UTF-8
+`event_id|timestamp|actor|event_type|payload_hash|prev_hash`; payload_hash is the
+SHA-256 of canonical sanitized payload. The first previous hash is GENESIS.
+Verify full chains per tenant; never concatenate tenant chains. Host-level
+administrators can rewrite databases, so production needs an external audit anchor.
+
+## Offline demos and verification
+
+`python -m examples.demo_scenarios` runs happy_path (90 GEL success),
+human_escalation (220 GEL human approval), prompt_injection_attack (parameter
+change blocked), refund_dispute (signed refund after dispute), and
+ tenant_switch_comparison (220 GEL unknown merchant: Bank approval vs Telecom
+allow). All run offline, seed separate stores and use ephemeral sandbox keys.
+`DemoResult` contains scenario_name, tenant_id, runs[], final_transaction,
+audit_events (first tenant), tenant_audits (complete chains keyed by tenant),
+audit_valid, audit_error, comparison (tenant-to-PolicyDecision map). Reset rotates
+the namespace and preserves every old database, event and idempotency record.
+
+Run `.venv/Scripts/python.exe -m pytest -v` from the repository root.
+Batch 2 can build the Task Tracker API, SSE events and E01-E17 scenario suite on
+these models. Authentication, proof of possession and real payment rails remain
+outside this local sandbox. LICENSE is preserved.

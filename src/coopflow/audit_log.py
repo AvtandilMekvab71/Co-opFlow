@@ -46,6 +46,14 @@ class AuditLog:
                     idempotency_key TEXT UNIQUE NOT NULL, action_hash TEXT NOT NULL,
                     action TEXT NOT NULL, record TEXT NOT NULL, decision TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS approvals (nonce TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS agents (agent_id TEXT PRIMARY KEY, record TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS mandate_revocations (mandate_id TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS idempotency_index (
+                    mandate_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, txn_id TEXT NOT NULL,
+                    PRIMARY KEY(mandate_id, idempotency_key));
+                CREATE TABLE IF NOT EXISTS dispute_cases (
+                    case_id TEXT PRIMARY KEY, action_id TEXT UNIQUE NOT NULL,
+                    original_txn_id TEXT, evidence_hash TEXT NOT NULL);
             ''')
 
     def connect(self):
@@ -86,15 +94,21 @@ class AuditLog:
                      event_type=event_type, payload=payload, payload_hash=digest(payload),
                      prev_hash=row['hash'] if row else 'GENESIS')
         event['hash'] = self.event_hash(event)
-        result = AuditEvent(**event)
-        conn.execute('INSERT INTO audit(event_id,timestamp,actor,event_type,payload,payload_hash,prev_hash,hash) VALUES(?,?,?,?,?,?,?,?)',
+        cursor = conn.execute('INSERT INTO audit(event_id,timestamp,actor,event_type,payload,payload_hash,prev_hash,hash) VALUES(?,?,?,?,?,?,?,?)',
                      (event['event_id'], event['timestamp'], actor, event_type, canonical_json(payload), event['payload_hash'], event['prev_hash'], event['hash']))
-        return result
+        return AuditEvent(**event, seq=cursor.lastrowid, task_id=payload.get('task_id'),
+                          stage=payload.get('stage', event_type), rule_ids=payload.get('rule_ids', []))
 
     def list_events(self, limit: int | None = None, offset: int = 0) -> list[AuditEvent]:
         with closing(self.connect()) as conn:
             rows = conn.execute('SELECT * FROM audit ORDER BY seq LIMIT ? OFFSET ?', (limit if limit is not None else -1, offset)).fetchall()
-        return [AuditEvent(**{k: json.loads(row[k]) if k == 'payload' else row[k] for k in row.keys() if k != 'seq'}) for row in rows]
+        result = []
+        for row in rows:
+            event = {k: json.loads(row[k]) if k == 'payload' else row[k] for k in row.keys()}
+            payload = event['payload']
+            result.append(AuditEvent(**event, task_id=payload.get('task_id'),
+                stage=payload.get('stage', event['event_type']), rule_ids=payload.get('rule_ids', [])))
+        return result
 
     def verify_chain(self, conn=None) -> tuple[bool, str | None]:
         if conn is None:

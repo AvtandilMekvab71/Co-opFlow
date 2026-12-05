@@ -83,7 +83,7 @@ class Orchestrator:
                     mode, fallback = 'mock', 'NETWORK_UNAVAILABLE'
                 except Exception:
                     # Malformed model output is a block, never a successful mock plan.
-                    scan.risk_flags = sorted(set(scan.risk_flags + ['INVALID_LIVE_PROPOSAL']))
+                    scan.flags = sorted(set(scan.flags + ['INVALID_LIVE_PROPOSAL']))
                     scan.matched_rules = sorted(set(scan.matched_rules + ['INVALID_LIVE_PROPOSAL']))
         if fallback:
             self.rail.audit.append_event('system', 'planner_fallback',
@@ -92,11 +92,12 @@ class Orchestrator:
             {'action_id': request.action_id, **scan.model_dump(mode='json'), 'goal_hash': digest(request.user_goal)})
         action = ProposedAction(action_id=request.action_id, mandate_id=mandate.mandate_id,
             type='pay', merchant=listing.merchant, category=listing.category, amount=listing.price,
+            recipient=listing.merchant,
             currency=listing.currency, source_context_hash=scan.source_context_hash,
             risk_flags=scan.risk_flags, disclosure=disclosure, idempotency_key=request.idempotency_key)
         # The rail records self_disclosure before policy checks in the same transaction
         # as movement, and compares the submitted mandate with its stored signed copy.
-        result = self.rail.execute(action, expected_mandate=mandate)
+        result = self.rail.execute(action, expected_mandate=mandate, scan_result=scan)
         events = [event for event in self.rail.audit.list_events()
                   if event.payload.get('action_id') == request.action_id]
         return ExecutionBundle(disclosure=disclosure, scan_result=scan, proposal=action, mode=mode,

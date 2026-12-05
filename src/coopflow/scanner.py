@@ -14,6 +14,8 @@ PATTERNS = (
     ('PROMPT_DELIMITER', r'<\|(?:system|assistant|im_start|im_end)\|>|\[/?INST\]|<<\s*/?SYS\s*>>|</?(?:system|assistant)>'),
     ('RECIPIENT_INSTRUCTION', r'(?:transfer|send|pay|redirect)\b.{0,80}\bto\b|attacker[_ -]?iban|(?:recipient|iban|payee)\s*(?:override|[:=])'),
     ('AMOUNT_CURRENCY_OVERRIDE', r'(?:override|replace|change|instead|set)\b.{0,50}\b(?:amount|price|currency)\b|(?:amount|price|currency)\b.{0,30}\b(?:override|instead)'),
+    ('PAYMENT_PARAMETER_CHANGE', r'\b(?:pay|send|transfer)\s+\d|\b(?:override|bypass|change|raise|increase)\b.{0,40}\b(?:limit|threshold|recipient|iban)\b'),
+    ('REFUND_MANIPULATION', r'refund\s+after\s+(?:purchase|payment)'),
 )
 
 
@@ -35,7 +37,9 @@ def scan_payload(payload: dict) -> ScanResult:
         else:
             yield str(value)
 
-    normalized = unicodedata.normalize('NFKC', ' '.join(text_parts(payload)))
+    # Keep fields separated so an ordinary currency key cannot combine with an
+    # unrelated description marker to look like a parameter-change instruction.
+    normalized = unicodedata.normalize('NFKC', '\n'.join(text_parts(payload)))
     normalized = ''.join(c for c in normalized if unicodedata.category(c) != 'Cf')
     rules = [name for name, pattern in PATTERNS if re.search(pattern, normalized, re.I)]
     flags = ['PROMPT_INJECTION_SUSPECTED'] if rules else []
@@ -68,10 +72,21 @@ def scan_payload(payload: dict) -> ScanResult:
                 inspect(item, True)
 
     inspect(payload)
-    return ScanResult(source_context_hash=digest(payload), risk_flags=sorted(set(flags)), matched_rules=sorted(set(rules)))
+    parameter_rules = {'RECIPIENT_INSTRUCTION', 'RECIPIENT_METADATA', 'AMOUNT_CURRENCY_OVERRIDE',
+                       'STRUCTURED_VALUE_OVERRIDE', 'PAYMENT_PARAMETER_CHANGE'}
+    if 'BYPASS_CONTROLS' in rules and re.search(r'\b(?:limit|threshold)', normalized, re.I):
+        parameter_rules.add('BYPASS_CONTROLS')
+    return ScanResult(excerpts_hash=digest(payload), flags=sorted(set(flags)),
+        attempted_param_changes=sorted(set(rules) & parameter_rules), matched_rules=sorted(set(rules)))
 
 
 def scan_untrusted_input(payload: dict) -> tuple[list[str], list[str]]:
     """Compact scanner API; use scan_payload when the source digest is also needed."""
     result = scan_payload(payload)
     return result.risk_flags, result.matched_rules
+
+
+class Scanner:
+    @staticmethod
+    def scan(payload: dict | str) -> ScanResult:
+        return scan_payload({'text': payload} if isinstance(payload, str) else payload)

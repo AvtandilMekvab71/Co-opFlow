@@ -39,7 +39,7 @@ def create_app(db_path=None, *, signing_key=None, approval_public_key=None, poli
     rail = registry.resolve(registry.default_id)
     audit = rail.audit
     demos = DemoRunner(registry)
-    app = FastAPI(title='Co-opFlow Sandbox', version='2.0.0',
+    app = FastAPI(title='Co-opFlow Sandbox', version='2.1.0',
                   responses={code: {'model': ErrorResponse} for code in (403, 404, 409, 422, 503)})
     app.state.rail = rail
     app.state.audit = audit
@@ -49,23 +49,24 @@ def create_app(db_path=None, *, signing_key=None, approval_public_key=None, poli
     def resolve_rail(tenant_id: str | None = None):
         return registry.resolve(tenant_id)
 
-    def record_failure(event_type, code, request):
+    def record_failure(event_type, code, request, rule='17'):
         try:
             selected = registry.resolve(request.query_params.get('tenant_id'))
-            selected.audit.append_event('system', event_type, {'code': code})
+            selected.audit.append_event('system', event_type, {'code': code, 'rule_ids': [rule]})
         except Exception:
             pass  # No movement occurs if audit is unavailable; never log raw exceptions.
 
     @app.exception_handler(RequestValidationError)
     async def invalid_input(request: Request, exc):
         record_failure('request_rejected', 'INVALID_REQUEST', request)
-        return JSONResponse(status_code=422, content={'decision': 'BLOCK', 'detail': 'INVALID_REQUEST'})
+        return JSONResponse(status_code=422, content=ErrorResponse(detail='INVALID_REQUEST').model_dump(mode='json'))
 
     async def expected_error(request: Request, exc):
         code = str(exc)
-        record_failure('request_rejected', code, request)
+        rule = '16' if isinstance(exc, (NotFound, InvalidApproval)) else '18' if code == 'IDEMPOTENCY_PAYLOAD_CONFLICT' else '17'
+        record_failure('request_rejected', code, request, rule)
         status = 404 if isinstance(exc, NotFound) else 403 if isinstance(exc, InvalidApproval) else 409
-        return JSONResponse(status_code=status, content={'decision': 'BLOCK', 'detail': code})
+        return JSONResponse(status_code=status, content=ErrorResponse(detail=code, primary_rule_id=rule, rule_ids=[rule]).model_dump(mode='json'))
 
     for error in (Conflict, NotFound, InvalidApproval):
         app.add_exception_handler(error, expected_error)
@@ -73,11 +74,11 @@ def create_app(db_path=None, *, signing_key=None, approval_public_key=None, poli
     @app.exception_handler(PlanningError)
     async def invalid_plan(request: Request, exc):
         record_failure('request_rejected', 'INVALID_AGENT_INPUT', request)
-        return JSONResponse(status_code=422, content={'decision': 'BLOCK', 'detail': 'INVALID_AGENT_INPUT'})
+        return JSONResponse(status_code=422, content=ErrorResponse(detail='INVALID_AGENT_INPUT').model_dump(mode='json'))
 
     async def fail_closed(request: Request, exc):
         record_failure('internal_error', 'FAIL_CLOSED_INTERNAL_ERROR', request)
-        return JSONResponse(status_code=503, content={'decision': 'BLOCK', 'detail': 'FAIL_CLOSED_INTERNAL_ERROR'})
+        return JSONResponse(status_code=503, content=ErrorResponse(detail='FAIL_CLOSED_INTERNAL_ERROR').model_dump(mode='json'))
 
     app.add_exception_handler(Exception, fail_closed)
     app.add_exception_handler(IntegrityError, fail_closed)

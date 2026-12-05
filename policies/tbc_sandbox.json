@@ -1,13 +1,1 @@
-{
-  "tenant_id": "tbc_sandbox",
-  "policy_pack_version": "1.0.0",
-  "currency": "GEL",
-  "default_max_per_txn": 300.0,
-  "default_approval_threshold": 150.0,
-  "allowed_categories": ["electronics", "groceries", "utilities", "books", "transport"],
-  "blocked_categories": ["gambling", "weapons", "crypto_unverified", "adult"],
-  "merchant_allowlist": ["alta.ge", "zoommer.ge", "veli.store", "glovo.ge", "tbc_pay"],
-  "require_approval_for_unknown_merchant": true,
-  "block_on_injection_flag": true,
-  "refund_window_hours": 168
-}
+{"alias":"bank_pack.json"}

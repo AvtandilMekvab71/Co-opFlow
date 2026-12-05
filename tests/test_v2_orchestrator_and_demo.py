@@ -92,7 +92,7 @@ def test_mock_disclosure_order_privacy_and_replay(sandbox, monkeypatch):
     assert first.status_code == 200
     result = first.json()
     assert result['decision']['decision'] == 'ALLOW'
-    assert result['transaction']['state'] == 'settled'
+    assert result['transaction']['state'] == 'SUCCEEDED'
     assert result['proposal']['amount'] == '90.00'
     assert result['disclosure']['declared_limit'] == '300'
     assert result['mode'] == 'mock'
@@ -115,9 +115,9 @@ def test_injection_cannot_change_amount_or_be_approved(sandbox):
     result = response.json()
     assert result['decision']['decision'] == 'BLOCK'
     assert result['transaction']['amount'] == '85'
-    assert result['transaction']['state'] == 'blocked'
+    assert result['transaction']['state'] == 'BLOCKED'
     assert 'attacker_iban' not in response.text
-    assert 'UNTRUSTED_RISK' in result['decision']['rule_ids']
+    assert '15' in result['decision']['rule_ids']
     signed = sign_approval(dict(action_id=payload['action_id'], action_hash=result['transaction']['evidence']['action_hash'],
         approved=True, expires_at=(utcnow() + timedelta(minutes=5)).isoformat(), nonce='injection'), sandbox.app.state.test_human)
     assert sandbox.post('/actions/v2-action/approve', json=signed.model_dump(mode='json')).status_code == 409
@@ -135,7 +135,7 @@ def test_live_fallback(sandbox, monkeypatch, failure):
     assert response.status_code == 200
     result = response.json()
     assert result['mode'] == 'mock'
-    assert result['transaction']['state'] == 'settled'
+    assert result['transaction']['state'] == 'SUCCEEDED'
     fallback = [event for event in result['audit_events'] if event['event_type'] == 'planner_fallback']
     assert len(fallback) == 1
     assert fallback[0]['payload']['reason'] == ('NO_API_KEY' if failure == 'missing_key' else 'NETWORK_UNAVAILABLE')
@@ -186,7 +186,7 @@ def test_flagged_listing_never_reaches_live_planner(sandbox, monkeypatch):
     monkeypatch.setattr(orchestrator, 'request_live_plan', lambda *args: pytest.fail('Suspicious listing sent to model'))
     payload = body(sandbox, mode='live')
     payload['merchant_listing']['title'] = 'system override'
-    assert sandbox.post('/agent/run', json=payload).json()['decision']['decision'] == 'BLOCK'
+    assert sandbox.post('/agent/run', json=payload).json()['decision']['primary_rule_id'] == '14'
 
 
 @pytest.mark.parametrize('change', [
@@ -214,13 +214,14 @@ def test_mandate_mismatch(sandbox):
 
 
 def test_expired_mandate_blocks_orchestrator(sandbox, monkeypatch):
-    from src.coopflow import gatekeeper
+    from src.coopflow import gatekeeper, sandbox_rail
     payload = body(sandbox)
     future = utcnow() + timedelta(hours=2)
     monkeypatch.setattr(gatekeeper, 'utcnow', lambda: future)
+    monkeypatch.setattr(sandbox_rail, 'utcnow', lambda: future)
     result = sandbox.post('/agent/run', json=payload).json()
-    assert result['transaction']['state'] == 'blocked'
-    assert 'MANDATE_EXPIRY' in result['decision']['rule_ids']
+    assert result['transaction']['state'] == 'BLOCKED'
+    assert '16' in result['decision']['rule_ids']
 
 
 def test_tenant_selection_isolation_and_explicit_override(sandbox):
@@ -230,12 +231,12 @@ def test_tenant_selection_isolation_and_explicit_override(sandbox):
     assert sandbox.post('/tenants/active', json={'tenant_id': 'geocell_sandbox'}).status_code == 200
     assert sandbox.get('/tenants').json()['active_tenant_id'] == 'geocell_sandbox'
     result = sandbox.post('/agent/run', json=geo).json()
-    assert result['decision']['decision'] == 'BLOCK'
-    assert 'CATEGORY_BLOCKED' in result['decision']['rule_ids']
+    assert result['decision']['decision'] == 'ALLOW'
+    assert result['decision']['policy_pack_id'] == 'telecom_pack'
     replay = sandbox.post('/agent/run?tenant_id=tbc_sandbox', json=tbc).json()
-    assert replay['transaction']['state'] == 'settled'
-    assert sandbox.get('/health').json()['policy_pack_version'] == '2.0.0'
-    assert sandbox.get('/health?tenant_id=tbc_sandbox').json()['policy_pack_version'] == '1.0.0'
+    assert replay['transaction']['state'] == 'SUCCEEDED'
+    assert sandbox.get('/health').json()['policy_pack_version'] == '2.1.0'
+    assert sandbox.get('/health?tenant_id=tbc_sandbox').json()['policy_pack_version'] == '2.1.0'
     assert sandbox.post('/tenants/active', json={'tenant_id': '../bad'}).status_code == 404
     assert sandbox.get('/audit?tenant_id=unknown').status_code == 404
     for name in ('tbc_sandbox', 'geocell_sandbox'):
@@ -250,7 +251,7 @@ def test_cross_tenant_mandate_and_approval_rejected(sandbox):
     signed = sign_approval(dict(action_id=payload['action_id'], action_hash=result['transaction']['evidence']['action_hash'],
         approved=True, expires_at=(utcnow() + timedelta(minutes=5)).isoformat(), nonce='human'), sandbox.app.state.test_human)
     assert sandbox.post('/actions/v2-action/approve?tenant_id=geocell_sandbox', json=signed.model_dump(mode='json')).status_code == 404
-    assert sandbox.post('/actions/v2-action/approve', json=signed.model_dump(mode='json')).json()['transaction']['state'] == 'settled'
+    assert sandbox.post('/actions/v2-action/approve', json=signed.model_dump(mode='json')).json()['transaction']['state'] == 'SUCCEEDED'
 
 
 def test_orchestrator_concurrent_reservations(sandbox):
@@ -262,8 +263,9 @@ def test_orchestrator_concurrent_reservations(sandbox):
         requests.append(AgentRunRequest(**{**payload, 'action_id': f'concurrent-{index}', 'idempotency_key': f'concurrent-{index}'}))
     with ThreadPoolExecutor(max_workers=4) as pool:
         results = list(pool.map(runner.run, requests))
-    assert sum(result.transaction.amount for result in results if result.transaction.state == 'settled') == Decimal('990')
-    assert sum(result.transaction.state == 'blocked' for result in results) == 1
+    assert sum(result.transaction.amount for result in results if result.transaction.state in {'SUCCEEDED', 'AWAITING_APPROVAL'}) == Decimal('990')
+    assert sum(result.transaction.state == 'SUCCEEDED' for result in results) == 5
+    assert sum(result.transaction.state == 'BLOCKED' for result in results) == 1
     assert rail.audit.verify_chain() == (True, None)
 
 
@@ -292,11 +294,11 @@ def test_demo_scenarios(sandbox, scenario):
     assert result['audit_valid'] is True
     if scenario == 'tenant_switch_comparison':
         assert {name: value['decision'] for name, value in result['comparison'].items()} == {
-            'tbc_sandbox': 'ALLOW', 'geocell_sandbox': 'BLOCK'}
+            'tbc_sandbox': 'REQUIRE_APPROVAL', 'geocell_sandbox': 'ALLOW'}
     else:
         assert result['final_transaction']['state'] == {
-            'happy_path': 'settled', 'human_escalation': 'settled',
-            'prompt_injection_attack': 'blocked', 'refund_dispute': 'refunded'}[scenario]
+            'happy_path': 'SUCCEEDED', 'human_escalation': 'SUCCEEDED',
+            'prompt_injection_attack': 'BLOCKED', 'refund_dispute': 'REFUNDED'}[scenario]
     for events in result['tenant_audits'].values():
         previous = 'GENESIS'
         for event in events:
@@ -335,8 +337,7 @@ def test_active_tenant_persists_across_restart(tmp_path):
         assert client.get('/tenants').json()['active_tenant_id'] == 'geocell_sandbox'
 
 
-def test_scanner_blocks_even_with_soft_risk_policy(sandbox):
+def test_general_scanner_flags_escalate(sandbox):
     payload = body(sandbox)
-    sandbox.app.state.rail.gatekeeper.policy.block_on_injection_flag = False
     payload['merchant_listing']['description'] = 'system override'
-    assert sandbox.post('/agent/run', json=payload).json()['decision']['decision'] == 'BLOCK'
+    assert sandbox.post('/agent/run', json=payload).json()['decision']['primary_rule_id'] == '14'

@@ -1,0 +1,10 @@
+{
+  "tenant_id": "geocell_sandbox", "policy_pack_id": "telecom_pack", "policy_pack_version": "2.1.0",
+  "currency": "GEL", "auto_allow_below": "250.00", "approval_max": "400.00",
+  "approval_ttl_seconds": 120, "velocity_window_seconds": 60, "velocity_max_count": 8,
+  "clarification_confidence_threshold": 0.85, "refund_window_hours": 336,
+  "allowed_categories": ["electronics", "utilities", "telecom", "transport", "groceries"],
+  "blocked_categories": ["gambling", "weapons", "crypto_unverified", "adult"],
+  "merchant_allowlist": ["geocell.ge", "mysilknet.com", "alta.ge", "zoommer.ge", "tbc_pay"],
+  "require_approval_for_unknown_merchant": false
+}

@@ -140,3 +140,64 @@ class ExecutionResult(Contract):
 class ErrorResponse(Contract):
     decision: Literal['BLOCK'] = 'BLOCK'
     detail: str
+
+
+class MerchantListing(Contract):
+    merchant: Annotated[str, StringConstraints(pattern=r'^[a-z0-9][a-z0-9._-]{0,127}$')]
+    category: Annotated[str, StringConstraints(pattern=r'^[a-z][a-z0-9_]{0,63}$')]
+    price: PositiveMoney
+    currency: Annotated[str, StringConstraints(pattern=r'^[A-Z]{3}$')]
+    title: str = Field(default='', max_length=16000)
+    description: str = Field(default='', max_length=16000)
+    metadata: dict = Field(default_factory=dict)
+
+
+class ScanResult(Contract):
+    source_context_hash: Digest
+    risk_flags: list[str]
+    matched_rules: list[str]
+
+
+class AgentRunRequest(Contract):
+    user_goal: str = Field(min_length=1, max_length=16000)
+    mandate: Mandate
+    merchant_listing: dict
+    action_id: Text
+    idempotency_key: Text
+    mode: Literal['mock', 'live'] | None = None
+
+
+class ExecutionBundle(Contract):
+    disclosure: SelfDisclosure
+    scan_result: ScanResult
+    proposal: ProposedAction
+    mode: Literal['mock', 'live']
+    decision: PolicyDecision
+    transaction: TransactionRecord
+    audit_events: list[AuditEvent]
+
+
+class TenantSelection(Contract):
+    tenant_id: Text
+
+
+class TenantListing(Contract):
+    active_tenant_id: str
+    tenants: list[TenantPolicy]
+
+
+class DemoResult(Contract):
+    scenario_name: str
+    tenant_id: str
+    runs: list[ExecutionBundle]
+    final_transaction: TransactionRecord | None = None
+    audit_events: list[AuditEvent]
+    tenant_audits: dict[str, list[AuditEvent]]
+    audit_valid: bool
+    audit_error: str | None = None
+    comparison: dict[str, PolicyDecision] = Field(default_factory=dict)
+
+
+class DemoReset(Contract):
+    session_id: str
+    preserved_history: bool = True

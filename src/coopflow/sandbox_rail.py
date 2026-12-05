@@ -98,8 +98,12 @@ class SandboxRail:
     def _save(self, tx, decision, conn):
         conn.execute('UPDATE transactions SET record=?,decision=? WHERE txn_id=?', (tx.model_dump_json(), decision.model_dump_json(), tx.txn_id))
 
-    def execute(self, action: ProposedAction) -> ExecutionResult:
+    def execute(self, action: ProposedAction, *, expected_mandate: Mandate | None = None) -> ExecutionResult:
         with self.audit.transaction() as conn:
+            if expected_mandate is not None:
+                stored = self._mandate(action.mandate_id, conn)
+                if stored is None or stored != expected_mandate:
+                    raise InvalidApproval('MANDATE_MISMATCH')
             action_hash = digest(action.model_dump(mode='json'))
             existing = conn.execute('SELECT * FROM transactions WHERE idempotency_key=? OR action_id=?', (action.idempotency_key, action.action_id)).fetchone()
             if existing:

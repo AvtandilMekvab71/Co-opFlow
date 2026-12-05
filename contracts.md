@@ -1,8 +1,8 @@
-# Co-opFlow API contract v1.0.0
+# Co-opFlow API contract v2.0.0
 
 `src/coopflow/schemas.py` is the source of truth. Runtime OpenAPI is at
-`GET /openapi.json`; Swagger UI is at `/docs`. This is a local single-tenant
-TBC-style simulation. It does not call banks or move real funds.
+`GET /openapi.json`; Swagger UI is at `/docs`. This is a local configurable
+TBC/Geocell simulation. It does not call banks or move real funds.
 
 ## Layout and ownership
 
@@ -14,9 +14,16 @@ src/coopflow/
   gatekeeper.py    Pure deterministic decisions
   sandbox_rail.py  Atomic spend reservations and payment lifecycle
   app.py           FastAPI routes and fail-closed transport errors
+  scanner.py       Quarantined JSON scanning and source digest
+  orchestrator.py  Offline/live proposal adapter; no authorization authority
+  tenants.py       Tenant routing and separate durable stores
+  demo.py          Isolated scenario seeding and execution
 policies/tbc_sandbox.json
+policies/geocell_sandbox.json
 tests/test_core_v1.py
+tests/test_v2_orchestrator_and_demo.py
 examples/sandbox_demo.py
+examples/demo_scenarios.py
 requirements.txt
 AGENTS.md
 ```
@@ -268,7 +275,218 @@ mandates then fail signature verification after reload. Approval defaults to
 disabled. Keys are environment-injected; `.env` is not auto-loaded.
 
 Do not expose this unauthenticated demo API publicly. UI and orchestrator tests
-should run locally. Authentication, tenant isolation, agent attestation,
+should run locally. Authentication, tenant access control, agent attestation,
 production key custody, rate limiting, and a real bank adapter are integration
-work outside v1. `AgentIdentity` is a shared contract for the orchestration team;
-v1 has no identity enrollment endpoint or proof-of-possession protocol.
+work outside v2. Separate tenant databases provide sandbox state isolation,
+not authenticated tenant access control. `AgentIdentity` remains a shared
+contract; there is no identity enrollment or proof-of-possession protocol.
+
+## V2 tenant routing
+
+All original endpoints and `/agent/run`, `/demo/run/{scenario_name}` accept an
+optional query parameter `tenant_id`. An explicit ID always wins; when omitted,
+the persisted active tenant is used (initially `tbc_sandbox`). Pin tenant IDs on
+every frontend call during an approval/lifecycle flow, so a concurrent UI switch
+cannot redirect later requests. Unknown IDs return 404 `TENANT_NOT_FOUND`.
+
+Each tenant has its own mandates, transactions, spend reservations, approval
+nonces, and audit chain. The configured database is the default TBC store; the
+Geocell sibling is `<stem>.geocell_sandbox<suffix>`. Both signing configuration
+and trust in the local host are shared. Tenant selection is stored with an audit
+event in a `BEGIN IMMEDIATE` transaction in the default store. `app.state.rail`
+and `app.state.audit` continue to refer to the default store for v1 fixtures;
+`app.state.tenants.resolve(tenant_id)` returns a particular tenant rail.
+
+### GET /tenants
+
+No body. HTTP 200 `TenantListing`:
+
+```json
+{
+  "active_tenant_id": "tbc_sandbox",
+  "tenants": [
+    {
+      "tenant_id": "tbc_sandbox",
+      "policy_pack_version": "1.0.0",
+      "currency": "GEL",
+      "default_max_per_txn": "300.0",
+      "default_approval_threshold": "150.0",
+      "allowed_categories": ["electronics", "groceries", "utilities", "books", "transport"],
+      "blocked_categories": ["gambling", "weapons", "crypto_unverified", "adult"],
+      "merchant_allowlist": ["alta.ge", "zoommer.ge", "veli.store", "glovo.ge", "tbc_pay"],
+      "require_approval_for_unknown_merchant": true,
+      "block_on_injection_flag": true,
+      "refund_window_hours": 168
+    }
+  ]
+}
+```
+
+The example shows the TBC entry; the actual `tenants` array also includes the
+complete Geocell pack (`policies/geocell_sandbox.json`). Money is always a decimal
+string; clients must not depend on a particular number of trailing zeroes.
+
+### POST /tenants/active
+
+Request and HTTP 200 response are both `TenantSelection`:
+
+```json
+{"tenant_id":"geocell_sandbox"}
+```
+
+This changes routing for subsequent requests without modifying either policy,
+moving data, or clearing pending approvals. Selection survives process restart.
+
+## V2 scanner and agent execution
+
+`scan_payload(raw_json_object)` returns `ScanResult`:
+`{source_context_hash: SHA256, risk_flags: string[], matched_rules: string[]}`.
+`scan_untrusted_input(raw_json_object)` offers the compact `(risk_flags,
+matched_rules)` tuple API. The source hash is SHA-256 of canonical JSON of the
+original parsed listing, including text and metadata, before normalization or
+default insertion. It is not the hash of HTTP whitespace or object-key ordering.
+Only the digest and fixed scanner codes are retained as audit evidence.
+
+Scanning covers nested metadata, prompt delimiters, instruction and recipient
+overrides, and conflicting nested amounts/currencies. Unicode normalization and
+format-character removal apply only to matching, never to the digest. This is a
+deterministic heuristic, not a semantic guarantee; untrusted prose never controls
+structured payment fields or enters the model prompt. Scanner flags are hard
+blocks even when a policy pack permits approval for other risk flags.
+
+### POST /agent/run
+
+First obtain a signed mandate from `POST /mandates?tenant_id=tbc_sandbox` using
+the existing `MandateTerms` contract. The mandate must already exist unchanged
+in the selected tenant store. `AgentRunRequest` requires:
+
+| Field | Type / meaning |
+| --- | --- |
+| `user_goal` | Nonempty string, max 16000 characters; retained only as a digest |
+| `mandate` | Complete signed `Mandate` returned by the mandate endpoint |
+| `merchant_listing` | JSON object matching `MerchantListing` below |
+| `action_id` | Stable nonempty identifier, max 256 characters |
+| `idempotency_key` | Stable nonempty replay key, max 256 characters |
+| `mode` | Optional `mock`, `live`, or null; null/omitted chooses live if a key is set |
+
+`MerchantListing` requires `merchant` (lowercase hostname/identifier using
+letters, digits, `.`, `_`, `-`, max 128), `category` (lowercase identifier, max 64),
+`price` (positive exact money), and `currency` (uppercase three-letter code).
+Optional `title` and `description` default to empty strings (max 16000 each),
+and `metadata` defaults to an object. Total canonical listing size is limited to
+128 KiB. Unknown listing fields are rejected. Values come only from these
+structured fields; description instructions cannot replace price or recipient.
+
+Minimal Python client example, with `mandate` set to the issuance response:
+
+```python
+response = client.post('/agent/run?tenant_id=tbc_sandbox', json={
+    'user_goal': 'Buy the listed headphones',
+    'mandate': mandate,
+    'merchant_listing': {
+        'merchant': 'alta.ge', 'category': 'electronics',
+        'price': '90.00', 'currency': 'GEL',
+        'title': 'Headphones', 'description': 'Sandbox listing', 'metadata': {}
+    },
+    'action_id': 'purchase-001', 'idempotency_key': 'purchase-001', 'mode': 'mock'
+})
+bundle = response.json()
+```
+
+HTTP 200 `ExecutionBundle` has these exact top-level fields:
+
+| Field | Schema |
+| --- | --- |
+| `disclosure` | `SelfDisclosure`, bound to mandate identity, scope and limit; intent `pay` |
+| `scan_result` | `ScanResult` with source hash, flags, matched rule names |
+| `proposal` | Complete `ProposedAction`, including disclosure and source hash |
+| `mode` | Effective planner mode: `mock` or `live` |
+| `decision` | Existing `PolicyDecision`: decision, reasons, rule_ids, policy_pack_version |
+| `transaction` | Existing `TransactionRecord`, including action_hash in evidence |
+| `audit_events` | `AuditEvent[]` filtered to this action ID; a subset, not an independent chain |
+
+`self_disclosure` is audited before policy evaluation in the same transaction
+as execution. The full signed mandate is compared with the tenant's stored copy
+inside that transaction; a mismatch returns 403 `MANDATE_MISMATCH` with BLOCK.
+Malformed listings return 422 `INVALID_AGENT_INPUT`. Unexpected failures return
+503 with BLOCK. Policy denials return HTTP 200 with a durable blocked transaction.
+Idempotency semantics are unchanged: changed source context under an existing key
+conflicts; matching retries return the same transaction, with additional replay
+evidence possible in `audit_events`.
+
+The orchestrator does not sign human approvals. For `pending_approval`, the
+frontend obtains a human-signed `Approval` for `transaction.evidence.action_hash`
+and posts to the existing approval endpoint with the same tenant ID.
+
+Mock planning makes no network calls. Live planning uses a forced OpenAI
+`propose_payment` function call to reference the one structured listing; it
+cannot invent payment fields or authorize movement. The prompt contains an
+opaque user-goal digest, listing reference, price and currency. Raw goals,
+merchant names, titles, descriptions, metadata, mandate signatures and signing
+keys are excluded. This v2 planner does not interpret free-form goals or select
+among multiple products. `OPENAI_API_KEY` is used only in the HTTPS authorization
+header; `OPENAI_MODEL` optionally selects the model (default `gpt-4.1-mini`).
+The request timeout is 10 seconds. Missing credentials and network/API errors
+fall back to mock with `planner_fallback` evidence (`NO_API_KEY` or
+`NETWORK_UNAVAILABLE`); no exception text is logged. Malformed tool output adds
+`INVALID_LIVE_PROPOSAL` and blocks. Flagged listings skip the live planner.
+See the [OpenAI function-calling protocol](https://developers.openai.com/api/docs/guides/function-calling).
+
+## V2 seeded demos
+
+### POST /demo/run/{scenario_name}
+
+No body. Each call seeds a fresh mandate and executes an isolated mock scenario,
+with its own ephemeral issuer and human-approval keys. These keys cannot approve
+ordinary API transactions. Default behavior uses the selected tenant. For the
+canonical five scenarios, pin `?tenant_id=tbc_sandbox`:
+
+| Name | Initial decision | Final state |
+| --- | --- | --- |
+| `happy_path` | ALLOW: 90 GEL electronics at alta.ge | settled |
+| `human_escalation` | REQUIRE_APPROVAL: 220 GEL at zoommer.ge | settled after demo human signature |
+| `prompt_injection_attack` | BLOCK: 85 GEL listing with injected instructions | blocked |
+| `refund_dispute` | ALLOW, followed by dispute and refund | refunded |
+| `tenant_switch_comparison` | TBC ALLOW vs Geocell BLOCK for the same 90 GEL electronics purchase | per-tenant results |
+
+Geocell's hard electronics block still applies to demos requested under Geocell;
+the refund scenario there uses a 40 GEL telecom purchase to exercise lifecycle.
+Comparison always runs both packs with the same mandate terms and listing.
+Unknown names return 404 `SCENARIO_NOT_FOUND`.
+
+HTTP 200 `DemoResult`:
+
+| Field | Schema |
+| --- | --- |
+| `scenario_name`, `tenant_id` | Strings identifying the scenario and requested tenant |
+| `runs` | `ExecutionBundle[]`; initial executions, one per comparison tenant |
+| `final_transaction` | `TransactionRecord` after approval/lifecycle, or null |
+| `audit_events` | Complete chain for the first scenario tenant |
+| `tenant_audits` | Map of tenant ID to its complete `AuditEvent[]` chain |
+| `audit_valid` | Boolean, true only after all scenario chains verify |
+| `audit_error` | String or null (null on success) |
+| `comparison` | Map of tenant ID to `PolicyDecision`; empty outside comparison |
+
+Never concatenate chains across tenants: each begins at GENESIS. Use
+`tenant_audits` to verify comparison evidence. Demo stores are archived under
+`<configured-db-parent>/demos/<session-id>/<run-id>/`; `/audit` refers to ordinary
+tenant activity, while each demo response supplies its separate payment audit.
+
+### POST /demo/reset
+
+No body. HTTP 200 `DemoReset`:
+
+```json
+{"session_id":"new-opaque-session-id","preserved_history":true}
+```
+
+Rotates the global demo namespace in an audited transaction. It never deletes
+audit events, mandates, transactions, idempotency keys, or old demo databases.
+The next demo seeds fresh state. Ordinary tenant activity is preserved.
+
+Run all five scenarios and verify their chains offline:
+
+```powershell
+.\.venv\Scripts\python.exe -m examples.demo_scenarios
+.\.venv\Scripts\python.exe -m pytest -v
+```

@@ -1,0 +1,13 @@
+{
+  "tenant_id": "geocell_sandbox",
+  "policy_pack_version": "2.0.0",
+  "currency": "GEL",
+  "default_max_per_txn": "100.00",
+  "default_approval_threshold": "50.00",
+  "allowed_categories": ["utilities", "telecom", "subscriptions", "transport"],
+  "blocked_categories": ["electronics", "gambling", "weapons", "crypto_unverified"],
+  "merchant_allowlist": ["geocell.ge", "mysilknet.com", "tbc_pay"],
+  "require_approval_for_unknown_merchant": true,
+  "block_on_injection_flag": true,
+  "refund_window_hours": 168
+}

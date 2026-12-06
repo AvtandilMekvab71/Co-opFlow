@@ -134,11 +134,14 @@ def test_live_fallback(sandbox, monkeypatch, failure):
     response = sandbox.post('/agent/run', json=payload)
     assert response.status_code == 200
     result = response.json()
-    assert result['mode'] == 'mock'
-    assert result['transaction']['state'] == 'SUCCEEDED'
+    assert result['mode'] == ('mock' if failure == 'missing_key' else 'live')
+    assert result['transaction']['state'] == ('SUCCEEDED' if failure == 'missing_key' else 'BLOCKED')
     fallback = [event for event in result['audit_events'] if event['event_type'] == 'planner_fallback']
-    assert len(fallback) == 1
-    assert fallback[0]['payload']['reason'] == ('NO_API_KEY' if failure == 'missing_key' else 'NETWORK_UNAVAILABLE')
+    assert len(fallback) == (1 if failure == 'missing_key' else 0)
+    if fallback:
+        assert fallback[0]['payload']['reason'] == 'NO_API_KEY'
+    else:
+        assert result['decision']['rule_ids'] == ['17'] or '17' in result['decision']['rule_ids']
     assert 'secret-untrusted-error' not in response.text
     assert 'test-secret-never-print' not in response.text
 

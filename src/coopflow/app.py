@@ -46,7 +46,7 @@ def create_app(db_path=None, *, signing_key=None, approval_public_key=None, poli
     audit = rail.audit
     demos = DemoRunner(registry)
     trackers = {name: TaskTracker(item) for name, item in registry.rails.items()}
-    app = FastAPI(title='Co-opFlow Sandbox', version='2.2.0',
+    app = FastAPI(title='Co-opFlow Sandbox', version='2.3.0',
                   responses={code: {'model': ErrorResponse} for code in (403, 404, 409, 422, 503)})
     app.state.rail = rail
     app.state.audit = audit

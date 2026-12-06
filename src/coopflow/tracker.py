@@ -5,7 +5,7 @@ from uuid import uuid4
 from .crypto import action_digest, digest
 from .gatekeeper import Gatekeeper, fail_closed
 from .output_guard import OutputGuard
-from .planning import ROOT, plan_task, scenario
+from .planning import ROOT, plan_task, prepare_task_plan, scenario
 from .sandbox_rail import Conflict, InvalidApproval, NotFound
 from .schemas import (Approval, ApprovalChallenge, IssuePatch, ProposedAction, ScanResult,
     StageEvent, TaskCreate, TaskReplay, TraceCard, TrackedIssue, TrackedTask, utcnow)
@@ -143,10 +143,24 @@ class TaskTracker:
     def create(self, request):
         task_id = uuid4().hex
         try:
+            # Never hold SQLite's write reservation or a read snapshot over an LLM request.
+            with closing(self.audit.connect()) as conn:
+                conn.execute('BEGIN')
+                mandate = self.rail._mandate(request.mandate_id, conn)
+                actor_id = mandate.agent_id if mandate else request.agent_id
+                row = conn.execute('SELECT record FROM agents WHERE agent_id=?', (actor_id,)).fetchone()
+                from .schemas import AgentIdentity
+                identity = AgentIdentity.model_validate_json(row['record']) if row else None
+                offline = plan_task(request, mandate, task_id, conn, identity)
+            action, scan, spec = prepare_task_plan(request, mandate, identity, task_id, offline,
+                on_disclosure=lambda disclosure: self.audit.append_event('agent', 'planner_self_disclosure',
+                    {'task_id':task_id, 'stage':'planning', 'disclosure_hash':digest(disclosure.model_dump(mode='json'))}))
             with self.audit.transaction() as conn:
                 task = self._new(request, task_id, conn)
-                mandate = self.rail._mandate(request.mandate_id, conn)
-                action, scan, spec = plan_task(request, mandate, task_id, conn)
+                self.audit.append_event('system', 'task_planned', {'task_id':task_id, 'stage':'planning',
+                    'mode':spec['planner_mode'], 'provider':spec.get('planner_provider'),
+                    'tool_sequence':spec.get('tool_sequence', []), 'fallback_reason':spec.get('fallback_reason'),
+                    'source_hash':task.text_hash}, conn)
                 self._run(task, action, scan, request.text, conn, spec=spec)
                 return self._read(task_id, conn)
         except (Conflict, NotFound, InvalidApproval):
@@ -157,6 +171,8 @@ class TaskTracker:
             with self.audit.transaction() as conn:
                 task = self._new(request, task_id, conn)
                 task.decision = fail_closed()
+                self.audit.append_event('system', 'task_planning_or_execution_failed',
+                    {'task_id':task_id, 'stage':'planning', 'rule_ids':['17'], 'source_hash':task.text_hash}, conn)
                 self._decision_issues(task, conn)
                 self._finish(task, 'FAILED', conn)
                 self._checkpoint(task, conn)

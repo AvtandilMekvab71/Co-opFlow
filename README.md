@@ -1,4 +1,4 @@
-# Co-opFlow v2 sandbox — persisted Batch 2
+# Co-opFlow v2 sandbox — Batch 3 tool calling and MCP
 
 Deterministic agent trust and payment control sandbox. No real funds or banking
 credentials are involved. See [contracts.md](contracts.md) for the shared API,
@@ -40,14 +40,22 @@ a persistent signing key, existing mandates become invalid after restart.
 `COOPFLOW_DB` overrides the default ignored `data/sandbox.sqlite3` location.
 Environment files are ignored but are not automatically loaded.
 
-The v2 orchestrator scans structured merchant listings, produces self-disclosure,
-and submits proposed actions to the deterministic rail. Mock mode is fully
-offline. With `OPENAI_API_KEY` set, the default planner uses OpenAI tool calling;
-`"mode": "mock"` always disables networking. `"mode": "live"` falls back to mock
-when the key is absent or the network/API is unavailable. `OPENAI_MODEL` overrides
-the default `gpt-4.1-mini`. Model output cannot change listing prices, recipients,
-limits, or payment decisions. Raw goals and merchant descriptions stay local;
-the planner sees an opaque goal digest, listing reference, price, and currency.
+The orchestrator scans structured merchant listings, produces self-disclosure,
+and submits proposed actions to the deterministic rail. Free-text `POST /tasks`
+orders in English or Georgian use two real OpenAI tool calls when
+`OPENAI_API_KEY` is configured: `self_disclose`, then one typed action tool.
+The model proposes payment fields; Gatekeeper alone decides. Filtered goal text
+is sent to the configured provider, while identities use opaque references and
+signing keys, mandate signatures, credentials and raw merchant descriptions are
+excluded. Stored task/audit context remains hash-only.
+
+`"mode":"mock"` or `COOPFLOW_PLANNER_MODE=mock` selects deterministic offline
+parsing. Without a key, the planner also falls back offline. Configured live
+timeouts, malformed tool output and API failures block #17 without execution.
+`OPENAI_MODEL` overrides `gpt-4.1-mini`; timeout and language mappings live in
+`policies/planner.json`. Tests select mock mode and fake all live transports.
+The existing structured `/agent/run` adapter keeps its one-listing tool schema;
+the same tracker, scanner, output guard and rail enforce its final result.
 
 `GET /tenants` lists TBC and Geocell packs. `POST /tenants/active` with
 `{"tenant_id": "geocell_sandbox"}` changes the persisted default. Each operational
@@ -111,6 +119,29 @@ Clarification creates a linked child proposal and rechecks all rules.
 E01–E17 presets are available, with one-click isolated fixtures via
 `POST /demo/run/E01` through `/demo/run/E17`. There are exactly three extra light
 presets: `scam_interception`, `address_clarification`, `cod_to_prepaid`.
+
+The MCP stdio adapter exposes `get_mandate_status`, `propose_action`,
+`propose_payment`, `request_refund`, `open_dispute`, `fx_lookup`, `get_task_trace`,
+and `verify_audit_chain`. Every tool goes through the existing tracker and policy
+pipeline. Pending approval remains pending; MCP offers no approval bypass.
+Start it from the repository root:
+
+```powershell
+.\.venv\Scripts\python.exe -m src.coopflow.mcp_server
+```
+
+It uses UTF-8 JSON-RPC stdio and needs no extra SDK dependency. MCP clients can
+launch it as a standard subprocess. Share `COOPFLOW_DB`, `COOPFLOW_SIGNING_KEY`
+and the approval public key with the API process to use the same sandbox state.
+
+The signed mandate, typed intent, ephemeral `payment_token`, human approval and
+atomic verification are labeled an **AP2 / ACP-inspired Agentic Payment & Mandate
+Protocol** (`coopflow.ap2-acp-inspired.v1`). This is a sandbox design mapping,
+not AP2/ACP wire compatibility or payment-provider certification. The token field
+is an optional opaque sandbox placeholder, excluded from serialization and never
+an authorization grant. See [contracts.md](contracts.md) for the complete mapping
+and the [AP2](https://github.com/google-agentic-commerce/AP2) and
+[ACP](https://www.agenticcommerce.dev/docs) references.
 
 This service is for local sandbox use with configurable tenants. A production deployment
 needs authenticated tenant/principal routing, protected mandate issuance and

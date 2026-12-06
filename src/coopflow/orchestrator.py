@@ -66,7 +66,11 @@ class Orchestrator:
         disclosure = SelfDisclosure(agent_id=mandate.agent_id, principal=mandate.principal,
             mandate_id=mandate.mandate_id, intent='pay', declared_scope=mandate.allowed_categories,
             declared_limit=mandate.max_per_txn)
-        mode = request.mode or ('live' if os.environ.get('OPENAI_API_KEY') else 'mock')
+        mode = request.mode or os.environ.get('COOPFLOW_PLANNER_MODE', 'auto')
+        if mode == 'auto':
+            mode = 'live' if os.environ.get('OPENAI_API_KEY') else 'mock'
+        if mode not in {'mock','live'}:
+            raise PlanningError('INVALID_PLANNER_MODE')
         fallback = None
         if mode == 'live':
             key = os.environ.get('OPENAI_API_KEY')
@@ -81,7 +85,9 @@ class Orchestrator:
                     if proposal != {'listing_ref': 'listing-1', 'intent': 'pay'}:
                         raise ValueError('INVALID_LIVE_PROPOSAL')
                 except (URLError, TimeoutError, OSError):
-                    mode, fallback = 'mock', 'NETWORK_UNAVAILABLE'
+                    scan.flags = sorted(set(scan.flags + ['INVALID_LIVE_PROPOSAL']))
+                    self.rail.audit.append_event('system', 'planner_failed',
+                        {'action_id':request.action_id, 'reason':'NETWORK_UNAVAILABLE', 'rule_ids':['17']})
                 except Exception:
                     # Malformed model output is a block, never a successful mock plan.
                     scan.flags = sorted(set(scan.flags + ['INVALID_LIVE_PROPOSAL']))

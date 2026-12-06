@@ -1,0 +1,13 @@
+{
+  "provider": "openai",
+  "model": "gpt-4.1-mini",
+  "timeout_seconds": 10,
+  "max_response_bytes": 131072,
+  "category_keywords": {
+    "electronics": ["electronics", "headphones", "phone", "ყურსასმენ", "ტელეფონ"],
+    "books": ["books", "book", "წიგნ"],
+    "utilities": ["utilities", "კომუნალურ"],
+    "groceries": ["groceries", "სურსათ"],
+    "telecom": ["telecom", "მობილურ"]
+  }
+}

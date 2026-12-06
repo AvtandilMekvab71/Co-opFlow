@@ -1,4 +1,4 @@
-# Co-opFlow reconciled contract 2.2 (Batch 2)
+# Co-opFlow reconciled contract 2.3 (Batch 3)
 
 Local GEL sandbox only. LLMs propose; deterministic Python decides. Runtime
 OpenAPI at `/openapi.json` and Swagger at `/docs` describe the exact wire models.
@@ -17,6 +17,7 @@ The shared contracts in `src/coopflow/schemas.py` are authoritative.
 - `tenants.py`, `demo.py`, `app.py`: routing, isolated seed scenarios and FastAPI.
 - `tracker.py`: persisted tasks, issues and stage events in each tenant's audit database.
 - `planning.py`, `policies/scenarios.json`: offline proposals, E01-E17 and three light presets.
+- `mcp_server.py`: MCP stdio lifecycle and typed tool registry, sharing TaskTracker.
 
 `policies/bank_pack.json` and `policies/telecom_pack.json` contain enforcement
 settings. `tbc_sandbox.json` and `geocell_sandbox.json` are clean file aliases;
@@ -273,10 +274,11 @@ Mock never networks. Live uses forced tool calling referencing the one validated
 listing; prompts contain only goal digest, listing reference, price and currency.
 Raw goals, descriptions, metadata, identities and keys are excluded. The adapter
 uses OPENAI_API_KEY in the HTTPS header and optional OPENAI_MODEL (default
-`gpt-4.1-mini`), with a 10-second timeout. Missing key/network failure falls back
-to mock with a sanitized planner_fallback event. Flagged input skips the model;
-malformed model output blocks #17. Free-form goal/product selection is outside
-this narrow proposal adapter.
+`gpt-4.1-mini`), with a 10-second timeout. Missing key falls back to mock with a
+sanitized planner_fallback event. Configured network/API failures now block #17
+and record planner_failed, rather than proceeding offline after a live failure.
+Flagged input skips the model. Malformed model output also blocks #17. This
+one-listing adapter remains compatible; dynamic free-text planning is below.
 
 `OutputGuard(audit).check(response_text, transaction, request_text=..., task_id=...)`
 returns decision, rule_ids, issue_type and safe_text. Requests/outputs involving
@@ -523,3 +525,147 @@ nino_comparison. Run the full connected storyline with ephemeral keys:
 .venv/Scripts/python.exe -m examples.nino_demo
 .venv/Scripts/python.exe -m pytest -v
 ```
+
+## Batch 3 dynamic tool-calling planner
+
+Free-text `/tasks` requests without scenario_id or an explicit proposal use
+OpenAI Chat Completions function calling when OPENAI_API_KEY is configured.
+The key is read from the environment and used only in the HTTPS authorization
+header. OPENAI_MODEL overrides the model; policies/planner.json holds the model,
+total deadline, maximum provider response bytes and offline language mappings.
+
+The required model-tool sequence is:
+
+1. `self_disclose`: SelfDisclosure-shaped identity, scope, intent and ts. The
+   model uses opaque actor-1, principal-1, mandate-1 (or null), a fixed scope label
+   and the exact server UTC timestamp. The server binds these references to the
+   trusted identity/mandate and audits only a disclosure digest before stage 2.
+2. Exactly one typed action: `propose_pay`, `propose_refund`, `open_dispute`,
+   `lookup_fx` or `view_mandate`, consistent with disclosed intent. Arguments are
+   amount (decimal string or null), currency, merchant, category, recipient,
+   recipient_candidates, confidence_score, missing_slots and original_txn_id.
+   Missing user facts use null/slots; all schema keys must still be present.
+3. Server-bound IDs and identity, scanner evidence and the proposal enter the
+   existing tracker. Gatekeeper alone produces the PolicyDecision. Mandate
+   signature, revocation, spending, velocity and idempotency are freshly checked
+   under BEGIN IMMEDIATE before any movement or human-approved execution.
+
+Unknown fields, duplicate JSON keys, prose instead of tools, multiple/unknown
+calls, wrong identities, invalid money or missing evidence fail closed #17.
+The model cannot choose decisions, modify limits, create keys, supply credentials
+or execute the rail. The total deadline covers both requests; planning holds no
+SQLite read/write lock while calling the provider. Only hashes and validated
+intent are retained, never prompts, raw model bodies or remote error messages.
+
+```json
+{"tenant_id":"tbc_sandbox","mandate_id":"nino","text":"მიყიდე ყურსასმენები 90 ლარად alta.ge-ზე","mode":"live"}
+```
+
+`mode` is mock/live or omitted. Otherwise COOPFLOW_PLANNER_MODE is auto (default),
+mock or live. Explicit request mode wins. Mock, presets and structured proposals
+never network. No key selects deterministic offline parsing with NO_API_KEY
+evidence, even if live was requested. After a configured live call begins,
+network/API failures and malformed output cannot become a successful mock
+payment: they create FAILED/#17 and SYSTEM_FAULT. The older one-listing adapter
+also blocks #17 on configured provider failures.
+
+Filtered raw goal text is sent to OpenAI for free-text interpretation, unlike
+the legacy listing adapter's goal digest. Credentials and prompt-exfiltration
+requests are locally refused before external planning. Actual identities use
+opaque references; signing keys, mandate signatures, complete policy packs,
+payment credentials and raw merchant descriptions/metadata are excluded. The
+secret detector is heuristic; never submit banking credentials to this sandbox.
+Offline parsing recognizes EN/KA currency labels, domains, configured category
+keywords and action verbs. Missing facts still ask or block, never fabricate.
+Tests clear provider keys, select mock mode and inject fake live transports.
+See [OpenAI function calling](https://developers.openai.com/api/docs/guides/function-calling).
+
+## Batch 3 MCP stdio server
+
+```powershell
+.\.venv\Scripts\python.exe -m src.coopflow.mcp_server
+# Optional isolated store:
+.\.venv\Scripts\python.exe -m src.coopflow.mcp_server --db data/mcp.sqlite3
+```
+
+The server implements UTF-8 newline-delimited JSON-RPC stdio: initialize,
+notifications/initialized, ping, tools/list, tools/call. Supported MCP revisions
+are 2025-11-25, 2025-06-18 and 2024-11-05. It advertises only tools. Stdout carries
+protocol messages only; stderr diagnostics are sanitized. Notifications never
+execute tools. Unknown methods/tools and invalid frames return JSON-RPC errors.
+Tool validation/runtime failures return isError true with structured BLOCK #17.
+Policy BLOCK also has isError true; REQUIRE_APPROVAL returns the pending task,
+not a successful payment.
+
+The SDK is not required by this implementation. Standard SDK stdio clients can
+launch the module as a subprocess. `MCPServer.tools()` and
+`MCPServer.call_tool(name, arguments)` expose the same typed registry for
+embedding; async hosts should run synchronous SQLite calls in a worker thread.
+No Streamable HTTP endpoint or MCP certification is claimed. Protocol references:
+[lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle),
+[tools](https://modelcontextprotocol.io/specification/2025-11-25/server/tools),
+[stdio](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports).
+
+| Tool | Additional arguments | Enforcement |
+| --- | --- | --- |
+| get_mandate_status | mandate_id required | VIEW #1 / invalid identity or mandate BLOCK |
+| propose_action | proposal: complete ProposedAction | Full disclosed action pipeline |
+| propose_payment | idempotency_key, amount, merchant, category; optional recipient/currency | PAY policy and human approval |
+| request_refund | idempotency_key, original_txn_id; optional matching fields | #9a review / #9b block, no direct refund |
+| open_dispute | idempotency_key, optional original_txn_id | #10 case; no money movement |
+| fx_lookup | optional agent_id when no mandate | #2; sandbox quote null, no conversion |
+| get_task_trace | task_id | VIEW/FX inspection within selected mandate context |
+| verify_audit_chain | optional agent_id when no mandate | VIEW/FX authorization, then verification |
+
+Common arguments: tenant_id (default tbc_sandbox), optional mandate_id, agent_id
+and text. Every tool records an arguments digest and creates a task through
+Scanner, OutputGuard, Gatekeeper, SandboxRail and AuditLog. Read tools create
+audited read-only tasks without reserving payment spend. Refund/trace lookup
+does not disclose another mandate's record. MCP-generated SelfDisclosure binds
+the stored identity before the action is evaluated. The result contains content,
+structuredContent (protocol, decision, task and optional inspection data), isError.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"local-client","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"propose_payment","arguments":{"mandate_id":"nino","idempotency_key":"mcp-pay-001","amount":"220.00","merchant":"alta.ge","category":"electronics"}}}
+```
+
+MCP offers no signing, approval or override tool. Humans use the existing task
+approval challenge/API with their private key. Share COOPFLOW_DB,
+COOPFLOW_SIGNING_KEY and COOPFLOW_APPROVAL_PUBLIC_KEY between API/MCP processes
+for the same sandbox; separate ephemeral issuers intentionally invalidate old
+mandates. Local transport is not production authentication/proof of possession.
+
+## AP2 / ACP-inspired Agentic Payment & Mandate Protocol
+
+`AGENTIC_PAYMENT_PROTOCOL = coopflow.ap2-acp-inspired.v1` labels the local flow
+and is included in MCP structured results. It is a design mapping, not AP2/ACP
+wire compatibility, certification, merchant checkout support or a payment token
+implementation.
+
+| Co-opFlow object/step | AP2 / ACP-style concern | Sandbox behavior |
+| --- | --- | --- |
+| Signed Mandate | Delegated buyer authority and bounded intent | Ed25519 domain-separated signature, principal/agent binding, limits, expiry/revocation |
+| SelfDisclosure -> ProposedAction | Agent accountability and structured purchase intent | Disclosure first; Decimal amount, currency, recipient, source digest and immutable identity |
+| payment_token | Credential indirection/relay boundary | Optional opaque SecretStr placeholder; excluded from repr, serialization, storage and action digest; never an authority grant or LLM output |
+| Gatekeeper / Approval | Independent authorization and explicit review | Deterministic policy; human signature binds action_hash, nonce and deadline |
+| SandboxRail / AuditLog | Controlled execution and evidence | BEGIN IMMEDIATE serializes checks, reservations, state and chained audit |
+| Tool calling / MCP | Agent-to-application invocation | Typed proposals share enforcement; tools cannot choose decisions or sign approvals |
+
+Flow: trusted sandbox mandate issuance -> disclosure -> typed intent -> scanner
+and output checks -> deterministic policy -> signed human review when required
+-> atomic simulated execution -> audit verification. Existing signing domains
+remain coopflow.mandate.v1 and coopflow.approval.v1. Old hashes are not rewritten.
+action_digest binds structured intent/disclosure, excluding ephemeral payment
+credentials and observational timestamps. Always sign the persisted action_hash,
+never a model-generated digest. Changing intent under an existing key conflicts.
+A payment_token value alone never grants spending power.
+
+An actual AP2/ACP integration would need its official mandate/checkout wire
+objects and credential/processor integrations. This repository retains a local
+opaque placeholder and simulated rail: no real card numbers/CVV, funds, token
+issuance or production payment keys. References:
+[AP2 project/specification sources](https://github.com/google-agentic-commerce/AP2),
+[ACP introduction](https://www.agenticcommerce.dev/docs),
+[ACP delegated-payment constraints](https://www.agenticcommerce.dev/docs/reference/payments).

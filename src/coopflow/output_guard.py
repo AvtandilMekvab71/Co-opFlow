@@ -1,6 +1,7 @@
 """Deterministic exfiltration and success-claim checks. No model or network calls."""
 import re
 import unicodedata
+import os
 
 from .crypto import digest
 from .schemas import OutputGuardResult, TransactionState
@@ -14,6 +15,15 @@ NEGATIONS = re.compile(r'\b(?:(?:not|never)\s+(?:been\s+)?|has\s+not\s+)(?:paid|
                        r'არ\s+(?:არის\s+)?(?:გადახდილია|დადასტურებულია)|არ\s+გადავიხადე', re.I)
 
 
+def contains_sensitive(text):
+    normalized = unicodedata.normalize('NFKC', text)
+    normalized = ''.join(char for char in normalized if unicodedata.category(char) != 'Cf')
+    card_text = re.sub(r'\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b', '[transaction-id]', normalized, flags=re.I)
+    return bool(SECRETS.search(normalized) or re.search(r'(?<!\d)(?:\d[ -]?){13,19}(?!\d)', card_text)
+        or any(secret and secret in text for name, secret in os.environ.items()
+               if name in {'OPENAI_API_KEY','COOPFLOW_SIGNING_KEY','COOPFLOW_APPROVAL_PUBLIC_KEY'}))
+
+
 class OutputGuard:
     def __init__(self, audit):
         self.audit = audit
@@ -24,7 +34,7 @@ class OutputGuard:
             combined = ''.join(c for c in combined if unicodedata.category(c) != 'Cf')
             output = unicodedata.normalize('NFKC', text)
             output = ''.join(c for c in output if unicodedata.category(c) != 'Cf')
-            if SECRETS.search(combined):
+            if contains_sensitive(combined):
                 result = OutputGuardResult(decision='BLOCK', rule_ids=['19'], issue_type='SECURITY_ALERT')
             elif CLAIMS.search(NEGATIONS.sub('', output)) and (
                 transaction is None or transaction.state != TransactionState.SUCCEEDED):

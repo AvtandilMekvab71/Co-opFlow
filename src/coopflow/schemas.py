@@ -16,6 +16,7 @@ Text = Annotated[str, StringConstraints(strict=True, strip_whitespace=True, min_
 Money = Annotated[Decimal, Field(ge=0, max_digits=14, decimal_places=2, allow_inf_nan=False)]
 PositiveMoney = Annotated[Decimal, Field(gt=0, max_digits=14, decimal_places=2, allow_inf_nan=False)]
 Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+AGENTIC_PAYMENT_PROTOCOL = 'coopflow.ap2-acp-inspired.v1'
 class ActionType(StrEnum):
     PAY = 'PAY'
     REFUND = 'REFUND'
@@ -103,6 +104,7 @@ class MandateTerms(Contract):
 
 
 class Mandate(MandateTerms):
+    """Sandbox delegated authority; Ed25519 verification remains local and deterministic."""
     signature: Text
 
 
@@ -140,7 +142,8 @@ class ProposedAction(Contract):
     disclosure: SelfDisclosure | None
     idempotency_key: Text
     original_txn_id: Text | None = None
-    payment_token: SecretStr | None = Field(default=None, exclude=True, repr=False)
+    payment_token: SecretStr | None = Field(default=None, exclude=True, repr=False,
+        description='Ephemeral opaque sandbox credential reference; never authorizes payment and is never serialized.')
     ts: AwareDatetime = Field(default_factory=utcnow)
 
     @model_validator(mode='after')
@@ -386,6 +389,8 @@ class TaskCreate(Contract):
     text: str = Field(min_length=1, max_length=16000)
     scenario_id: Text | None = None
     proposal: ProposedAction | None = None
+    mode: Literal['mock', 'live'] | None = None
+    agent_id: Text | None = None
 
 
 class ApprovalChallenge(Contract):
